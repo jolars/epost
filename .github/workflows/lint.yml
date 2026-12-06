@@ -29,3 +29,16 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
+
+  required-ci:
+    name: "Required CI (lint)"
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    needs: ["clippy", "rustfmt"]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require CI to succeed
+        env:
+          JOB_RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          jq -e 'any(.[]; . == "success") and all(.[]; . == "success" or . == "skipped")' <<< "$JOB_RESULTS"
