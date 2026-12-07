@@ -597,8 +597,7 @@ impl LaidOutBody {
             let c0 = sel.anchor_col.min(cursor_col) as usize;
             let c1 = sel.anchor_col.max(cursor_col) as usize;
             let mut out: Vec<(u16, u16, u16)> = Vec::new();
-            for li in r0..=r1 {
-                let line = &self.line_text[li];
+            for (li, line) in (r0..=r1).zip(&self.line_text[r0..=r1]) {
                 let len = line.chars().count();
                 let lo = c0.min(len);
                 let hi = (c1 + 1).min(len); // c1 inclusive
@@ -618,8 +617,7 @@ impl LaidOutBody {
         let sl = (sl as usize).min(n - 1);
         let el = (el as usize).min(n - 1);
         let mut out: Vec<(u16, u16, u16)> = Vec::new();
-        for li in sl..=el {
-            let line = &self.line_text[li];
+        for (li, line) in (sl..=el).zip(&self.line_text[sl..=el]) {
             let line_chars = line.chars().count() as u16;
             // Endpoints below are char indices into `line`; convert to
             // display-cell columns before pushing so the painter lands on
