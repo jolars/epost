@@ -736,7 +736,6 @@ dependencies = [
  "tui-term",
  "tui-textarea-2",
  "unicode-width",
- "vt100",
 ]
 
 [[package]]

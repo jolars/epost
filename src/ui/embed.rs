@@ -26,6 +26,7 @@ const WAKE_THROTTLE: Duration = Duration::from_millis(16);
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use portable_pty::{CommandBuilder, MasterPty, NativePtySystem, PtySize, PtySystem};
+use tui_term::vt100;
 
 use crate::ui::events::AppEvent;
 
