@@ -49,6 +49,16 @@ impl From<KeyEvent> for Input {
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        if key.code == KeyCode::BackTab {
+            return Self {
+                key: Key::Tab,
+                ctrl,
+                alt,
+                shift: true,
+            };
+        }
+
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let key = Key::from(key.code);
 
@@ -136,6 +146,10 @@ mod tests {
                 input(Key::Home, false, true, false),
             ),
             (
+                key_event(KeyCode::BackTab, KeyModifiers::CONTROL | KeyModifiers::ALT),
+                input(Key::Tab, true, true, true),
+            ),
+            (
                 key_event(
                     KeyCode::F(1),
                     KeyModifiers::ALT | KeyModifiers::CONTROL | KeyModifiers::SHIFT,
@@ -147,7 +161,7 @@ mod tests {
                 input(Key::Null, true, false, false),
             ),
         ] {
-            assert_eq!(Input::from(from), to, "{:?} -> {:?}", from, to);
+            assert_eq!(Input::from(from), to, "{from:?} -> {to:?}");
         }
     }
 
@@ -182,7 +196,7 @@ mod tests {
                 input(Key::Null, true, false, false),
             ),
         ] {
-            assert_eq!(Input::from(from), to, "{:?} -> {:?}", from, to);
+            assert_eq!(Input::from(from), to, "{from:?} -> {to:?}");
         }
     }
 
@@ -202,7 +216,7 @@ mod tests {
             ),
             (Event::FocusGained, input(Key::Null, false, false, false)),
         ] {
-            assert_eq!(Input::from(from.clone()), to, "{:?} -> {:?}", from, to);
+            assert_eq!(Input::from(from.clone()), to, "{from:?} -> {to:?}");
         }
     }
 
@@ -212,6 +226,6 @@ mod tests {
         let mut from = key_event(KeyCode::Char('a'), KeyModifiers::empty());
         from.kind = KeyEventKind::Release;
         let to = input(Key::Null, false, false, false);
-        assert_eq!(Input::from(from), to, "{:?} -> {:?}", from, to);
+        assert_eq!(Input::from(from), to, "{from:?} -> {to:?}");
     }
 }

@@ -1,22 +1,28 @@
 use crate::cursor::{CursorMove, DataCursor, ScreenCursor};
-use crate::highlight::LineHighlighter;
+use crate::highlight::{CursorCellRender, LineHighlighter};
 use crate::history::{Edit, EditKind, History};
 use crate::input::{Input, Key};
-use crate::ratatui::layout::{Alignment, Rect};
+use crate::layout::LayoutMetrics;
+use crate::ratatui::layout::{Alignment, Position, Rect};
 use crate::ratatui::style::{Color, Modifier, Style};
-use crate::ratatui::text::Line;
+use crate::ratatui::text::{Line, Text};
 use crate::ratatui::widgets::{Block, Widget};
 use crate::screen_map::{DataLine, ScreenLine};
 use crate::scroll::Scrolling;
 #[cfg(feature = "search")]
 use crate::search::Search;
-use crate::util::{Pos, num_digits, spaces};
+use crate::util::{Pos, spaces};
 use crate::widget::Viewport;
 use crate::word::{find_word_exclusive_end_forward, find_word_start_backward};
-use crate::wrap::{WrapMode, WrappedLine, effective_wrap_width, wrapped_rows};
+use crate::wrap::{WrapMode, WrappedLine, wrapped_rows};
+#[cfg(feature = "arbitrary")]
+use arbitrary::Arbitrary;
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::cmp::{self, Ordering};
 use std::fmt;
+use std::time::Instant;
 use unicode_width::UnicodeWidthChar as _;
 
 #[derive(Debug, Clone)]
@@ -49,7 +55,7 @@ impl From<Vec<String>> for YankText {
 impl fmt::Display for YankText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Piece(s) => write!(f, "{}", s),
+            Self::Piece(s) => write!(f, "{s}"),
             Self::Chunk(ss) => write!(f, "{}", ss.join("\n")),
         }
     }
@@ -60,6 +66,62 @@ struct CustomHighlight {
     range: ((usize, usize), (usize, usize)),
     style: Style,
     priority: u8,
+}
+
+/// A caller-provided text span that should be treated as an indivisible editing unit.
+///
+/// Columns are character columns, matching [`TextArea::cursor`]. Ranges are half-open:
+/// `start_col..end_col`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct AtomicRange {
+    pub row: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
+/// Bias used when a cursor position falls strictly inside an atomic range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum AtomicCursorBias {
+    Backward,
+    Forward,
+}
+
+/// Direction used when checking whether an atomic range should be deleted at the cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum AtomicDeleteDirection {
+    Backward,
+    Forward,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct AtomicRangeError {
+    pub rejected: Vec<RejectedAtomicRange>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct RejectedAtomicRange {
+    pub range: AtomicRange,
+    pub reason: AtomicRangeRejectReason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum AtomicRangeRejectReason {
+    Empty,
+    RowOutOfBounds,
+    ColumnOutOfBounds,
+    OverlapsPrevious,
 }
 
 /// Measured textarea height information for a given width.
@@ -73,6 +135,20 @@ pub struct TextAreaMeasure {
     pub min_rows: u16,
     /// Maximum rows allowed by the widget itself. Currently unbounded (`u16::MAX`).
     pub max_rows: u16,
+}
+
+/// Controls whether [`TextArea`] draws its own visual cursor into the rendered buffer.
+///
+/// This does not control terminal cursor shape or blinking. Backend-specific cursor
+/// shape setup, such as crossterm cursor styles, remains caller-owned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CursorRenderMode {
+    /// Draw the textarea cursor as a styled cell in the Ratatui buffer.
+    #[default]
+    Cell,
+    /// Do not draw a textarea-owned cursor cell.
+    Hidden,
 }
 
 /// A type to manage state of textarea. These are some important methods:
@@ -132,10 +208,12 @@ pub struct TextArea<'a> {
     tab_len: u8,
     hard_tab_indent: bool,
     history: History,
+    undo_coalescing: bool,
     cursor_line_style: Style,
     line_number_style: Option<Style>,
     pub(crate) viewport: Viewport,
     pub(crate) cursor_style: Style,
+    cursor_render_mode: CursorRenderMode,
     yank: YankText,
     #[cfg(feature = "search")]
     search: Search,
@@ -143,16 +221,17 @@ pub struct TextArea<'a> {
     wrap_mode: WrapMode,
     min_rows: u16,
     max_rows: u16,
-    pub(crate) placeholder: String,
-    pub(crate) placeholder_style: Style,
+    pub(crate) placeholder: Text<'a>,
     mask: Option<char>,
     selection_start: Option<DataCursor>,
     select_style: Style,
     custom_highlights: Vec<CustomHighlight>,
+    atomic_ranges: Vec<AtomicRange>,
     measure_cache: Option<(u16, TextAreaMeasure)>,
     pub(crate) screen_lines: RefCell<Vec<ScreenLine>>,
     pub(crate) data_pointers: RefCell<Vec<DataLine>>,
     pub(crate) area: Cell<Rect>,
+    pub(crate) rendered_cursor_position: Cell<Option<Position>>,
 }
 
 /// Convert any iterator whose elements can be converted into [`String`] into [`TextArea`]. Each [`String`] element is
@@ -249,10 +328,12 @@ impl<'a> TextArea<'a> {
             tab_len: 4,
             hard_tab_indent: false,
             history: History::new(50),
+            undo_coalescing: false,
             cursor_line_style: Style::default().add_modifier(Modifier::UNDERLINED),
             line_number_style: None,
             viewport: Viewport::default(),
             cursor_style: Style::default().add_modifier(Modifier::REVERSED),
+            cursor_render_mode: CursorRenderMode::Cell,
             yank: YankText::default(),
             #[cfg(feature = "search")]
             search: Search::default(),
@@ -260,16 +341,17 @@ impl<'a> TextArea<'a> {
             wrap_mode: WrapMode::None,
             min_rows: 1,
             max_rows: u16::MAX,
-            placeholder: String::new(),
-            placeholder_style: Style::default().fg(Color::DarkGray),
+            placeholder: Text::default().style(Style::default().fg(Color::DarkGray)),
             mask: None,
             selection_start: None,
             select_style: Style::default().bg(Color::LightBlue),
             custom_highlights: Default::default(),
+            atomic_ranges: Vec::new(),
             measure_cache: None,
             screen_lines: RefCell::new(Vec::new()),
             data_pointers: RefCell::new(Vec::new()),
             area: Cell::new(Rect::default()),
+            rendered_cursor_position: Cell::new(None),
         };
         textarea.screen_map_load();
         textarea
@@ -701,7 +783,7 @@ impl<'a> TextArea<'a> {
         };
 
         // Check invariants
-        debug_assert!(!self.lines.is_empty(), "no line after {:?}", input);
+        debug_assert!(!self.lines.is_empty(), "no line after {input:?}");
         let DataCursor(r, c) = self.cursor;
         debug_assert!(
             self.lines.len() > r,
@@ -786,9 +868,165 @@ impl<'a> TextArea<'a> {
         let DataCursor(row, col) = self.cursor;
         let after = Pos::new(row, col, after_offset);
         let edit = Edit::new(kind, before, after);
-        self.history.push(edit);
+        self.history
+            .push(edit, self.undo_coalescing, Instant::now());
+        self.atomic_ranges.clear();
         self.refresh_screen_map();
         self.reset_measure_cache();
+    }
+
+    fn validate_atomic_ranges<I>(&self, ranges: I) -> Result<Vec<AtomicRange>, AtomicRangeError>
+    where
+        I: IntoIterator<Item = AtomicRange>,
+    {
+        let mut ranges: Vec<_> = ranges.into_iter().collect();
+        ranges.sort_by_key(|range| (range.row, range.start_col));
+
+        let mut valid = Vec::with_capacity(ranges.len());
+        let mut rejected = Vec::new();
+        let mut previous_valid: Option<AtomicRange> = None;
+
+        for range in ranges {
+            let reason = if range.start_col == range.end_col {
+                Some(AtomicRangeRejectReason::Empty)
+            } else if range.row >= self.lines.len() {
+                Some(AtomicRangeRejectReason::RowOutOfBounds)
+            } else {
+                let line_len = self.lines[range.row].chars().count();
+                if range.start_col > range.end_col || range.end_col > line_len {
+                    Some(AtomicRangeRejectReason::ColumnOutOfBounds)
+                } else if previous_valid.is_some_and(|previous| {
+                    previous.row == range.row && range.start_col < previous.end_col
+                }) {
+                    Some(AtomicRangeRejectReason::OverlapsPrevious)
+                } else {
+                    None
+                }
+            };
+
+            if let Some(reason) = reason {
+                rejected.push(RejectedAtomicRange { range, reason });
+            } else {
+                previous_valid = Some(range);
+                valid.push(range);
+            }
+        }
+
+        if rejected.is_empty() {
+            Ok(valid)
+        } else {
+            Err(AtomicRangeError { rejected })
+        }
+    }
+
+    fn atomic_range_containing_cursor(&self, cursor: DataCursor) -> Option<AtomicRange> {
+        self.atomic_ranges.iter().copied().find(|range| {
+            range.row == cursor.0 && range.start_col < cursor.1 && cursor.1 < range.end_col
+        })
+    }
+
+    fn normalize_data_cursor_around_atomic_ranges(
+        &self,
+        cursor: DataCursor,
+        bias: AtomicCursorBias,
+    ) -> DataCursor {
+        let Some(range) = self.atomic_range_containing_cursor(cursor) else {
+            return cursor;
+        };
+
+        match bias {
+            AtomicCursorBias::Backward => DataCursor(range.row, range.start_col),
+            AtomicCursorBias::Forward => DataCursor(range.row, range.end_col),
+        }
+    }
+
+    fn atomic_range_at_data_cursor(
+        &self,
+        cursor: DataCursor,
+        direction: AtomicDeleteDirection,
+    ) -> Option<AtomicRange> {
+        self.atomic_ranges
+            .iter()
+            .copied()
+            .find(|range| match direction {
+                AtomicDeleteDirection::Backward => {
+                    range.row == cursor.0 && range.start_col < cursor.1 && cursor.1 <= range.end_col
+                }
+                AtomicDeleteDirection::Forward => {
+                    range.row == cursor.0 && range.start_col <= cursor.1 && cursor.1 < range.end_col
+                }
+            })
+    }
+
+    fn movement_atomic_bias(m: CursorMove) -> AtomicCursorBias {
+        match m {
+            CursorMove::Back
+            | CursorMove::Up
+            | CursorMove::Head
+            | CursorMove::Top
+            | CursorMove::WordBack
+            | CursorMove::ParagraphBack => AtomicCursorBias::Backward,
+            CursorMove::Forward
+            | CursorMove::Down
+            | CursorMove::End
+            | CursorMove::Bottom
+            | CursorMove::WordForward
+            | CursorMove::WordEnd
+            | CursorMove::ParagraphForward
+            | CursorMove::Jump(_, _)
+            | CursorMove::InViewport => AtomicCursorBias::Forward,
+        }
+    }
+
+    fn pos_at(&self, row: usize, col: usize) -> Pos {
+        Pos::new(row, col, self.line_offset(row, col))
+    }
+
+    fn expand_range_around_atomic_ranges(&self, start: Pos, end: Pos) -> (Pos, Pos) {
+        if self.atomic_ranges.is_empty() {
+            return (start, end);
+        }
+
+        let mut start_col = start.col;
+        let mut end_col = end.col;
+
+        if start.row == end.row {
+            for range in self
+                .atomic_ranges
+                .iter()
+                .filter(|range| range.row == start.row)
+            {
+                if range.start_col < end_col && start_col < range.end_col {
+                    start_col = start_col.min(range.start_col);
+                    end_col = end_col.max(range.end_col);
+                }
+            }
+        } else {
+            for range in self
+                .atomic_ranges
+                .iter()
+                .filter(|range| range.row == start.row)
+            {
+                if start_col < range.end_col {
+                    start_col = start_col.min(range.start_col);
+                }
+            }
+
+            for range in self
+                .atomic_ranges
+                .iter()
+                .filter(|range| range.row == end.row)
+            {
+                if range.start_col < end_col {
+                    end_col = end_col.max(range.end_col);
+                }
+            }
+        }
+
+        (
+            self.pos_at(start.row, start_col),
+            self.pos_at(end.row, end_col),
+        )
     }
 
     /// Insert a single character at current cursor position.
@@ -807,6 +1045,7 @@ impl<'a> TextArea<'a> {
         }
 
         self.delete_selection(false);
+        self.normalize_cursor_around_atomic_ranges(AtomicCursorBias::Forward);
         let DataCursor(row, col) = self.cursor;
         let line = &mut self.lines[row];
         let i = line
@@ -838,6 +1077,7 @@ impl<'a> TextArea<'a> {
     /// ```
     pub fn insert_str<S: AsRef<str>>(&mut self, s: S) -> bool {
         let modified = self.delete_selection(false);
+        self.normalize_cursor_around_atomic_ranges(AtomicCursorBias::Forward);
         let mut lines: Vec<_> = s
             .as_ref()
             .split('\n')
@@ -845,13 +1085,14 @@ impl<'a> TextArea<'a> {
             .collect();
         match lines.len() {
             0 => modified,
-            1 => self.insert_piece(lines.remove(0)),
-            _ => self.insert_chunk(lines),
+            1 => self.insert_piece(lines.remove(0)) || modified,
+            _ => self.insert_chunk(lines) || modified,
         }
     }
 
     fn insert_chunk(&mut self, chunk: Vec<String>) -> bool {
-        debug_assert!(chunk.len() > 1, "Chunk size must be > 1: {:?}", chunk);
+        debug_assert!(chunk.len() > 1, "Chunk size must be > 1: {chunk:?}");
+        self.normalize_cursor_around_atomic_ranges(AtomicCursorBias::Forward);
 
         let DataCursor(row, col) = self.cursor;
         let line = &mut self.lines[row];
@@ -881,13 +1122,13 @@ impl<'a> TextArea<'a> {
         if s.is_empty() {
             return false;
         }
+        self.normalize_cursor_around_atomic_ranges(AtomicCursorBias::Forward);
 
         let DataCursor(row, col) = self.cursor;
         let line = &mut self.lines[row];
         debug_assert!(
             !s.contains('\n'),
-            "string given to TextArea::insert_piece must not contain newline: {:?}",
-            line,
+            "string given to TextArea::insert_piece must not contain newline: {line:?}",
         );
 
         let i = line
@@ -904,6 +1145,7 @@ impl<'a> TextArea<'a> {
     }
 
     fn delete_range(&mut self, start: Pos, end: Pos, should_yank: bool) {
+        let (start, end) = self.expand_range_around_atomic_ranges(start, end);
         self.cursor = DataCursor(start.row, start.col);
 
         if start.row == end.row {
@@ -1002,15 +1244,10 @@ impl<'a> TextArea<'a> {
         if let Some((offset_delta, col_delta)) = find_end(&line[start_offset..]) {
             let end_offset = start_offset + offset_delta;
             let end_col = start_col + col_delta;
-            let removed = self.lines[start_row]
-                .drain(start_offset..end_offset)
-                .as_str()
-                .to_string();
-            self.yank = removed.clone().into();
-            self.push_history(
-                EditKind::DeleteStr(removed),
+            self.delete_range(
+                Pos::new(start_row, start_col, start_offset),
                 Pos::new(start_row, end_col, end_offset),
-                start_offset,
+                true,
             );
             return true;
         }
@@ -1062,18 +1299,12 @@ impl<'a> TextArea<'a> {
         }
 
         let DataCursor(row, _) = self.cursor;
-        let line = &mut self.lines[row];
+        let line = &self.lines[row];
         if let Some((i, _)) = line.char_indices().nth(col) {
             let (bytes, chars) = bytes_and_chars(chars, &line[i..]);
-            let removed = line.drain(i..i + bytes).as_str().to_string();
-
-            self.cursor = DataCursor(row, col);
-            self.push_history(
-                EditKind::DeleteStr(removed.clone()),
-                Pos::new(row, col + chars, i + bytes),
-                i,
-            );
-            self.yank = removed.into();
+            let start = Pos::new(row, col, i);
+            let end = Pos::new(row, col + chars, i + bytes);
+            self.delete_range(start, end, true);
             true
         } else {
             false
@@ -1127,6 +1358,7 @@ impl<'a> TextArea<'a> {
     /// ```
     pub fn insert_newline(&mut self) {
         self.delete_selection(false);
+        self.normalize_cursor_around_atomic_ranges(AtomicCursorBias::Forward);
 
         let DataCursor(row, col) = self.cursor;
         let line = &mut self.lines[row];
@@ -1190,6 +1422,12 @@ impl<'a> TextArea<'a> {
         if self.delete_selection(false) {
             return true;
         }
+        if self
+            .delete_atomic_range_at_cursor(AtomicDeleteDirection::Backward)
+            .is_some()
+        {
+            return true;
+        }
 
         let DataCursor(row, col) = self.cursor;
         if col == 0 {
@@ -1226,13 +1464,24 @@ impl<'a> TextArea<'a> {
         if self.delete_selection(false) {
             return true;
         }
-
-        let before = self.cursor;
-        self.move_cursor_with_shift(CursorMove::Forward, false);
-        if before == self.cursor {
-            return false; // Cursor didn't move, meant no character at next of cursor.
+        if self
+            .delete_atomic_range_at_cursor(AtomicDeleteDirection::Forward)
+            .is_some()
+        {
+            return true;
         }
 
+        // Advance in text coordinates: screen movement is ambiguous for zero-width
+        // characters and at wrapped boundaries, but deletion consumes one scalar.
+        let DataCursor(row, col) = self.cursor;
+        if col < self.lines[row].chars().count() {
+            self.cursor.1 += 1;
+        } else if row + 1 < self.lines.len() {
+            self.cursor = DataCursor(row + 1, 0);
+        } else {
+            return false;
+        }
+        self.history.break_run();
         self.delete_char()
     }
 
@@ -1306,6 +1555,12 @@ impl<'a> TextArea<'a> {
         if self.delete_selection(false) {
             return true;
         }
+        if self
+            .delete_atomic_range_at_cursor(AtomicDeleteDirection::Backward)
+            .is_some()
+        {
+            return true;
+        }
         let DataCursor(r, c) = self.cursor;
         if let Some(col) = find_word_start_backward(&self.lines[r], c) {
             self.delete_piece(col, c - col)
@@ -1334,6 +1589,12 @@ impl<'a> TextArea<'a> {
     /// ```
     pub fn delete_next_word(&mut self) -> bool {
         if self.delete_selection(false) {
+            return true;
+        }
+        if self
+            .delete_atomic_range_at_cursor(AtomicDeleteDirection::Forward)
+            .is_some()
+        {
             return true;
         }
         let DataCursor(r, c) = self.cursor;
@@ -1399,6 +1660,7 @@ impl<'a> TextArea<'a> {
     /// ```
     pub fn paste(&mut self) -> bool {
         self.delete_selection(false);
+        self.normalize_cursor_around_atomic_ranges(AtomicCursorBias::Forward);
         match self.yank.clone() {
             YankText::Piece(s) => self.insert_piece(s),
             YankText::Chunk(c) => self.insert_chunk(c),
@@ -1491,6 +1753,84 @@ impl<'a> TextArea<'a> {
     /// ```
     pub fn is_selecting(&self) -> bool {
         self.selection_start.is_some()
+    }
+
+    /// Set atomic ranges, panicking if any range is invalid.
+    ///
+    /// This is the ergonomic API for trusted callers. Use [`TextArea::try_set_atomic_ranges`] when
+    /// parser errors should be reported instead of panicking.
+    pub fn set_atomic_ranges<I>(&mut self, ranges: I)
+    where
+        I: IntoIterator<Item = AtomicRange>,
+    {
+        if let Err(err) = self.try_set_atomic_ranges(ranges) {
+            panic!("invalid atomic ranges: {err:?}");
+        }
+    }
+
+    /// Set atomic ranges and report invalid input without changing the current ranges.
+    pub fn try_set_atomic_ranges<I>(&mut self, ranges: I) -> Result<(), AtomicRangeError>
+    where
+        I: IntoIterator<Item = AtomicRange>,
+    {
+        let ranges = self.validate_atomic_ranges(ranges)?;
+        self.atomic_ranges = ranges;
+        self.normalize_cursor_around_atomic_ranges(AtomicCursorBias::Forward);
+        if let Some(selection_start) = self.selection_start {
+            let normalized = self.normalize_data_cursor_around_atomic_ranges(
+                selection_start,
+                AtomicCursorBias::Backward,
+            );
+            self.selection_start = Some(normalized);
+            if self.selection_positions().is_none() {
+                self.cancel_selection();
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove all configured atomic ranges.
+    pub fn clear_atomic_ranges(&mut self) {
+        self.atomic_ranges.clear();
+    }
+
+    /// Get the configured atomic ranges, sorted by `(row, start_col)`.
+    pub fn atomic_ranges(&self) -> &[AtomicRange] {
+        &self.atomic_ranges
+    }
+
+    /// Normalize the current cursor if it is strictly inside an atomic range.
+    ///
+    /// Returns `true` when the cursor moved.
+    pub fn normalize_cursor_around_atomic_ranges(&mut self, bias: AtomicCursorBias) -> bool {
+        let normalized = self.normalize_data_cursor_around_atomic_ranges(self.cursor, bias);
+        if normalized == self.cursor {
+            false
+        } else {
+            self.move_data_cursor(normalized);
+            true
+        }
+    }
+
+    /// Return the atomic range hit by a directional deletion at the current cursor.
+    pub fn atomic_range_at_cursor(&self, direction: AtomicDeleteDirection) -> Option<AtomicRange> {
+        self.atomic_range_at_data_cursor(self.cursor, direction)
+    }
+
+    /// Delete the atomic range hit by a directional deletion at the current cursor.
+    ///
+    /// The returned range is the pre-delete range. A successful deletion cancels the active selection. As with other successful content mutations, configured atomic ranges are cleared after the edit is recorded.
+    pub fn delete_atomic_range_at_cursor(
+        &mut self,
+        direction: AtomicDeleteDirection,
+    ) -> Option<AtomicRange> {
+        let range = self.atomic_range_at_cursor(direction)?;
+        // The old selection endpoints may no longer exist after deleting the atom.
+        self.cancel_selection();
+        let start = self.pos_at(range.row, range.start_col);
+        let end = self.pos_at(range.row, range.end_col);
+        self.delete_range(start, end, false);
+        Some(range)
     }
 
     fn line_offset(&self, row: usize, col: usize) -> usize {
@@ -1649,6 +1989,7 @@ impl<'a> TextArea<'a> {
 
     fn move_cursor_with_shift(&mut self, m: CursorMove, shift: bool) {
         if let Some(cursor) = m.next_cursor(self.screen_cursor(), self, &self.viewport) {
+            self.history.break_run(); // Moving the cursor ends the current typing run
             if shift {
                 if self.selection_start.is_none() {
                     self.start_selection();
@@ -1656,15 +1997,26 @@ impl<'a> TextArea<'a> {
             } else {
                 self.cancel_selection();
             }
-            let previous = self.cursor;
-            self.cursor = self.screen_to_data_cursor(cursor);
-            if self.wrap_mode() != WrapMode::None
-                && (previous.1 == self.lines[previous.0].chars().count()
-                    || self.cursor.1 == self.lines[self.cursor.0].chars().count())
-            {
-                // Entering or leaving EOL can add or remove its visual caret row.
-                self.refresh_screen_map();
-            }
+            let cursor = self.screen_to_data_cursor(cursor);
+            self.move_data_cursor(
+                self.normalize_data_cursor_around_atomic_ranges(
+                    cursor,
+                    Self::movement_atomic_bias(m),
+                ),
+            );
+        }
+    }
+
+    fn move_data_cursor(&mut self, cursor: DataCursor) {
+        let previous = self.cursor;
+        self.cursor = cursor;
+        if previous != cursor
+            && self.wrap_mode != WrapMode::None
+            && (previous.1 == self.lines[previous.0].chars().count()
+                || cursor.1 == self.lines[cursor.0].chars().count())
+        {
+            // Moving to or from EOL can add or remove a visual caret row.
+            self.refresh_screen_map();
         }
     }
 
@@ -1683,6 +2035,7 @@ impl<'a> TextArea<'a> {
         if let Some(cursor) = self.history.undo(&mut self.lines) {
             self.cancel_selection();
             self.cursor = self.clamp_cursor_to_buffer(cursor);
+            self.atomic_ranges.clear();
             self.refresh_screen_map();
             self.reset_measure_cache();
             true
@@ -1708,6 +2061,7 @@ impl<'a> TextArea<'a> {
         if let Some(cursor) = self.history.redo(&mut self.lines) {
             self.cancel_selection();
             self.cursor = self.clamp_cursor_to_buffer(cursor);
+            self.atomic_ranges.clear();
             self.refresh_screen_map();
             self.reset_measure_cache();
             true
@@ -1723,9 +2077,13 @@ impl<'a> TextArea<'a> {
         lnum_len: u8,
     ) -> Line<'b> {
         let fragment = &line[wrapped.start_byte..wrapped.end_byte];
+        let cursor_cell = match self.cursor_render_mode {
+            CursorRenderMode::Cell => CursorCellRender::Draw(self.cursor_style),
+            CursorRenderMode::Hidden => CursorCellRender::Hidden,
+        };
         let mut hl = LineHighlighter::new(
             fragment,
-            self.cursor_style,
+            cursor_cell,
             self.tab_len,
             self.mask,
             self.select_style,
@@ -1763,7 +2121,7 @@ impl<'a> TextArea<'a> {
                 .filter_map(|(start, end)| {
                     let start = cmp::max(start, wrapped.start_byte);
                     let end = cmp::min(end, wrapped.end_byte);
-                    (start < end).then_some((start - wrapped.start_byte, end - wrapped.start_byte))
+                    (start < end).then(|| (start - wrapped.start_byte, end - wrapped.start_byte))
                 })
                 .collect::<Vec<_>>();
             if !clipped.is_empty() {
@@ -2014,6 +2372,47 @@ impl<'a> TextArea<'a> {
         self.history.max_items()
     }
 
+    /// Set whether consecutive single-character edits are coalesced into one undo step. This is disabled by default, so
+    /// undo removes one character at a time. Enable it to undo a word of typing at a time instead.
+    ///
+    /// A run covers characters of one class (word, punctuation or whitespace), so undo stops on the same boundaries as
+    /// [`TextArea::delete_word`] and [`CursorMove::WordForward`]. Trailing whitespace joins the run it ends rather than
+    /// starting a new one, and consecutive spaces or tabs stay in that same run. A pause of 500 milliseconds or more
+    /// also ends a run, so text typed in separate sittings stays separate. A newline, cursor move, paste, range
+    /// deletion or switch between inserting and deleting ends a run as well.
+    /// ```
+    /// use tui_textarea::TextArea;
+    ///
+    /// let mut textarea = TextArea::default();
+    /// textarea.set_undo_coalescing(true);
+    /// for c in "hello world".chars() {
+    ///     textarea.insert_char(c);
+    /// }
+    /// textarea.undo();
+    /// assert_eq!(textarea.lines(), ["hello "]);
+    /// textarea.undo();
+    /// assert_eq!(textarea.lines(), [""]);
+    ///
+    /// // Punctuation is a separate class, so code undoes in meaningful pieces
+    /// let mut textarea = TextArea::default();
+    /// textarea.set_undo_coalescing(true);
+    /// for c in "foo();".chars() {
+    ///     textarea.insert_char(c);
+    /// }
+    /// textarea.undo();
+    /// assert_eq!(textarea.lines(), ["foo"]);
+    /// ```
+    pub fn set_undo_coalescing(&mut self, coalesce: bool) {
+        self.undo_coalescing = coalesce;
+        self.history.break_run();
+    }
+
+    /// Get whether consecutive single-character edits are coalesced into one undo step. The default
+    /// value is `false`.
+    pub fn undo_coalescing(&self) -> bool {
+        self.undo_coalescing
+    }
+
     /// Set the style of line at cursor. By default, the cursor line is styled with underline. To stop styling the
     /// cursor line, set the default style.
     /// ```
@@ -2081,8 +2480,7 @@ impl<'a> TextArea<'a> {
         self.line_number_style
     }
 
-    /// Set the placeholder text. The text is set in the textarea when no text is input. Setting a non-empty string `""`
-    /// enables the placeholder. The default value is an empty string so the placeholder is disabled by default.
+    /// Set the placeholder text. The text is shown when the textarea is empty. Setting a non-empty string enables the placeholder. The default value is an empty string so the placeholder is disabled by default.
     /// To customize the text style, see [`TextArea::set_placeholder_style`].
     /// ```
     /// use tui_textarea::TextArea;
@@ -2096,7 +2494,12 @@ impl<'a> TextArea<'a> {
     /// assert!(textarea.placeholder_style().is_some());
     /// ```
     pub fn set_placeholder_text(&mut self, placeholder: impl Into<String>) {
-        self.placeholder = placeholder.into();
+        let placeholder = placeholder.into();
+        if placeholder.is_empty() {
+            self.placeholder.lines.clear();
+        } else {
+            self.placeholder.lines = vec![Line::raw(placeholder)];
+        }
         self.reset_measure_cache();
     }
 
@@ -2115,10 +2518,38 @@ impl<'a> TextArea<'a> {
     /// assert_eq!(textarea.placeholder_style(), Some(style));
     /// ```
     pub fn set_placeholder_style(&mut self, style: Style) {
-        self.placeholder_style = style;
+        self.placeholder.style = style;
     }
 
-    /// Get the placeholder text. An empty string means the placeholder is disabled. The default value is an empty string.
+    /// Set a styled placeholder. The placeholder is shown when the textarea is empty and may contain multiple styled spans or lines. Pass [`Text::default()`] to disable it.
+    ///
+    /// This accepts any value that converts into [`Text`], including strings, [`Line`] values, and complete `Text` values.
+    /// ```
+    /// use ratatui::style::{Color, Style};
+    /// use ratatui::text::{Line, Span, Text};
+    /// use tui_textarea::TextArea;
+    ///
+    /// let mut textarea = TextArea::default();
+    /// textarea.set_styled_placeholder(Line::from(vec![
+    ///     Span::styled("Required: ", Style::default().fg(Color::Red)),
+    ///     Span::raw("enter your name"),
+    /// ]));
+    /// assert_eq!(textarea.placeholder().lines.len(), 1);
+    ///
+    /// textarea.set_styled_placeholder(Text::from_iter([Line::raw("First line"), Line::raw("Second line")]));
+    /// assert_eq!(textarea.placeholder().lines.len(), 2);
+    /// ```
+    pub fn set_styled_placeholder(&mut self, placeholder: impl Into<Text<'a>>) {
+        self.placeholder = placeholder.into();
+        self.reset_measure_cache();
+    }
+
+    /// Get the complete placeholder, including its lines, spans, and styles.
+    pub fn placeholder(&self) -> &Text<'a> {
+        &self.placeholder
+    }
+
+    /// Get the first span of the first placeholder line. This preserves the legacy plain-text API; use [`TextArea::placeholder`] to inspect a styled or multiline placeholder.
     /// ```
     /// use tui_textarea::TextArea;
     ///
@@ -2126,7 +2557,11 @@ impl<'a> TextArea<'a> {
     /// assert_eq!(textarea.placeholder_text(), "");
     /// ```
     pub fn placeholder_text(&self) -> &'_ str {
-        self.placeholder.as_str()
+        self.placeholder
+            .lines
+            .first()
+            .and_then(|line| line.spans.first())
+            .map_or("", |span| span.content.as_ref())
     }
 
     /// Get the placeholder style. When the placeholder text is empty, it returns `None` since the placeholder is disabled.
@@ -2141,10 +2576,10 @@ impl<'a> TextArea<'a> {
     /// assert!(textarea.placeholder_style().is_some());
     /// ```
     pub fn placeholder_style(&self) -> Option<Style> {
-        if self.placeholder.is_empty() {
+        if self.placeholder.lines.is_empty() {
             None
         } else {
-            Some(self.placeholder_style)
+            Some(self.placeholder.style)
         }
     }
 
@@ -2193,8 +2628,11 @@ impl<'a> TextArea<'a> {
         self.mask
     }
 
-    /// Set the style of cursor. By default, a cursor is rendered in the reversed color. Setting the same style as
-    /// cursor line hides a cursor.
+    /// Set the style of the buffer-drawn cursor cell.
+    ///
+    /// By default, a cursor is rendered in the reversed color. This style is visible
+    /// when [`CursorRenderMode::Cell`] is active. It is stored but has no visual
+    /// effect while [`CursorRenderMode::Hidden`] is active.
     /// ```
     /// use ratatui::style::{Style, Color};
     /// use tui_textarea::TextArea;
@@ -2212,6 +2650,46 @@ impl<'a> TextArea<'a> {
     /// Get the style of cursor.
     pub fn cursor_style(&self) -> Style {
         self.cursor_style
+    }
+
+    /// Set how the textarea-owned cursor is rendered into the Ratatui buffer.
+    ///
+    /// [`CursorRenderMode::Cell`] is the default and preserves the historical
+    /// behavior. [`CursorRenderMode::Hidden`] suppresses only the textarea-owned
+    /// cursor cell so applications can place a native terminal cursor with
+    /// [`TextArea::rendered_cursor_position`].
+    pub fn set_cursor_render_mode(&mut self, mode: CursorRenderMode) {
+        self.cursor_render_mode = mode;
+    }
+
+    /// Get the current cursor render mode.
+    pub fn cursor_render_mode(&self) -> CursorRenderMode {
+        self.cursor_render_mode
+    }
+
+    /// Get the cursor position calculated during the most recent render.
+    ///
+    /// This returns terminal-relative coordinates suitable for
+    /// `ratatui_core::terminal::Frame::set_cursor_position` after rendering this
+    /// widget. It returns `None` before the first render or when the cursor cannot be
+    /// represented inside the most recent render area. Cursor shape and blinking are
+    /// backend concerns and are not controlled by `tui-textarea-2`.
+    ///
+    /// ```ignore
+    /// use tui_textarea::{CursorRenderMode, TextArea};
+    ///
+    /// let mut textarea = TextArea::default();
+    /// textarea.set_cursor_render_mode(CursorRenderMode::Hidden);
+    ///
+    /// # let area = ratatui::layout::Rect::default();
+    /// # let mut frame: ratatui::Frame = unimplemented!();
+    /// frame.render_widget(&textarea, area);
+    /// if let Some(position) = textarea.rendered_cursor_position() {
+    ///     frame.set_cursor_position(position);
+    /// }
+    /// ```
+    pub fn rendered_cursor_position(&self) -> Option<Position> {
+        self.rendered_cursor_position.get()
     }
 
     /// Get slice of line texts. This method borrows the content, but not moves. Note that the returned slice will
@@ -2251,6 +2729,7 @@ impl<'a> TextArea<'a> {
         self.history = History::new(self.history.max_items());
         self.selection_start = None;
         self.custom_highlights.clear();
+        self.atomic_ranges.clear();
         self.viewport = Viewport::default();
         self.refresh_screen_map();
         self.reset_measure_cache();
@@ -2442,10 +2921,10 @@ impl<'a> TextArea<'a> {
     /// assert_eq!(m.preferred_rows, 2);
     /// ```
     pub fn measure(&mut self, width_cols: u16) -> TextAreaMeasure {
-        if let Some((cached_width, cached_result)) = self.measure_cache {
-            if cached_width == width_cols {
-                return cached_result;
-            }
+        if let Some((cached_width, cached_result)) = self.measure_cache
+            && cached_width == width_cols
+        {
+            return cached_result;
         }
 
         let area = Rect {
@@ -2478,19 +2957,26 @@ impl<'a> TextArea<'a> {
     }
 
     fn measure_content_rows(&self, width_cols: u16) -> u16 {
-        if !self.placeholder.is_empty() && self.is_empty() {
-            return 1;
+        if !self.placeholder.lines.is_empty() && self.is_empty() {
+            return self.placeholder.lines.len().min(u16::MAX as usize) as u16;
         }
 
-        let rows = if self.wrap_mode == WrapMode::None {
-            self.lines.len()
-        } else {
-            let line_number_len = self.line_number_style.map(|_| num_digits(self.lines.len()));
-            let wrap_width = effective_wrap_width(width_cols, line_number_len);
+        let rows = if let Some(wrap_width) = self.layout_metrics(width_cols).wrap_width() {
             wrapped_rows(&self.lines, self.wrap_mode, wrap_width, self.tab_len).len()
+        } else {
+            self.lines.len()
         };
 
         rows.min(u16::MAX as usize) as u16
+    }
+
+    pub(crate) fn layout_metrics(&self, inner_width: u16) -> LayoutMetrics {
+        LayoutMetrics::new(
+            inner_width,
+            self.lines.len(),
+            self.line_number_style.is_some(),
+            self.wrap_mode,
+        )
     }
 
     /// Check if the textarea has a empty content.
@@ -2646,7 +3132,7 @@ impl<'a> TextArea<'a> {
             .search
             .forward(&self.lines, self.cursor.into(), match_cursor)
         {
-            self.cursor = cursor.into();
+            self.move_data_cursor(cursor.into());
             true
         } else {
             false
@@ -2693,7 +3179,7 @@ impl<'a> TextArea<'a> {
             .search
             .back(&self.lines, self.cursor.into(), match_cursor)
         {
-            self.cursor = cursor.into();
+            self.move_data_cursor(cursor.into());
             true
         } else {
             false
@@ -2818,11 +3304,15 @@ mod tests {
     #[test]
     fn undo_clamps_invalid_cursor_from_history() {
         let mut textarea = TextArea::default();
-        textarea.history.push(Edit::new(
-            EditKind::DeleteStr(String::new()),
-            Pos::new(1, 10, 0),
-            Pos::new(0, 0, 0),
-        ));
+        textarea.history.push(
+            Edit::new(
+                EditKind::DeleteStr(String::new()),
+                Pos::new(1, 10, 0),
+                Pos::new(0, 0, 0),
+            ),
+            false,
+            Instant::now(),
+        );
 
         assert!(textarea.undo());
         assert_eq!(textarea.lines(), [""]);
@@ -2832,11 +3322,15 @@ mod tests {
     #[test]
     fn redo_clamps_invalid_cursor_from_history() {
         let mut textarea = TextArea::default();
-        textarea.history.push(Edit::new(
-            EditKind::InsertStr(String::new()),
-            Pos::new(0, 0, 0),
-            Pos::new(1, 10, 0),
-        ));
+        textarea.history.push(
+            Edit::new(
+                EditKind::InsertStr(String::new()),
+                Pos::new(0, 0, 0),
+                Pos::new(1, 10, 0),
+            ),
+            false,
+            Instant::now(),
+        );
 
         assert!(textarea.undo());
         assert!(textarea.redo());
@@ -2911,6 +3405,16 @@ mod tests {
         assert!(textarea.measure_cache.is_some());
 
         textarea.set_placeholder_text("placeholder");
+        assert_eq!(textarea.measure_cache, None);
+    }
+
+    #[test]
+    fn set_styled_placeholder_resets_measure_cache() {
+        let mut textarea = TextArea::default();
+        textarea.measure(4);
+        assert!(textarea.measure_cache.is_some());
+
+        textarea.set_styled_placeholder(Text::from_iter([Line::raw("First"), Line::raw("Second")]));
         assert_eq!(textarea.measure_cache, None);
     }
 

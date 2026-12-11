@@ -8,6 +8,7 @@ mod cursor;
 mod highlight;
 mod history;
 mod input;
+mod layout;
 mod screen_map;
 mod scroll;
 #[cfg(feature = "search")]
@@ -42,5 +43,8 @@ use termion;
 pub use cursor::CursorMove;
 pub use input::{Input, Key};
 pub use scroll::Scrolling;
-pub use textarea::{TextArea, TextAreaMeasure};
+pub use textarea::{
+    AtomicCursorBias, AtomicDeleteDirection, AtomicRange, AtomicRangeError,
+    AtomicRangeRejectReason, CursorRenderMode, RejectedAtomicRange, TextArea, TextAreaMeasure,
+};
 pub use wrap::WrapMode;

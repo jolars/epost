@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.85.0"
+rust-version = "1.88.0"
 name = "tui-textarea-2"
-version = "0.11.0"
+version = "0.14.1"
 authors = [
     "Simon Peter Rothgang <simonrothgang@icloud.com>",
     "rhysd <lin90162@yahoo.co.jp>",
@@ -53,7 +53,6 @@ license = "MIT"
 repository = "https://github.com/srothgan/tui-textarea"
 
 [package.metadata.docs.rs]
-targets = ["x86_64-unknown-linux-gnu"]
 features = [
     "search",
     "crossterm",
@@ -65,6 +64,7 @@ rustdoc-args = [
     "--cfg",
     "docsrs",
 ]
+targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
 arbitrary = ["dep:arbitrary"]
@@ -96,6 +96,10 @@ termwiz = [
 [lib]
 name = "tui_textarea"
 path = "src/lib.rs"
+
+[[example]]
+name = "atomic_ranges"
+path = "examples/atomic_ranges.rs"
 
 [[example]]
 name = "editor"
@@ -141,6 +145,11 @@ path = "examples/termwiz.rs"
 required-features = ["termwiz"]
 
 [[example]]
+name = "undo_coalescing"
+path = "examples/undo_coalescing.rs"
+required-features = ["crossterm"]
+
+[[example]]
 name = "variable"
 path = "examples/variable.rs"
 required-features = ["crossterm"]
@@ -149,6 +158,15 @@ required-features = ["crossterm"]
 name = "vim"
 path = "examples/vim.rs"
 required-features = ["crossterm"]
+
+[[example]]
+name = "wrap"
+path = "examples/wrap.rs"
+required-features = ["crossterm"]
+
+[[test]]
+name = "atomic"
+path = "tests/atomic.rs"
 
 [[test]]
 name = "cursor"

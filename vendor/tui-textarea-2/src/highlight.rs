@@ -41,6 +41,18 @@ impl Boundary {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CursorCellRender {
+    Draw(Style),
+    Hidden,
+}
+
+impl From<Style> for CursorCellRender {
+    fn from(style: Style) -> Self {
+        Self::Draw(style)
+    }
+}
+
 struct DisplayTextBuilder {
     tab_len: u8,
     width: usize,
@@ -98,7 +110,7 @@ pub struct LineHighlighter<'a> {
     boundaries: Vec<(Boundary, usize)>,
     style_begin: Style,
     cursor_at_end: bool,
-    cursor_style: Style,
+    cursor_cell: CursorCellRender,
     tab_len: u8,
     mask: Option<char>,
     select_at_end: bool,
@@ -108,7 +120,7 @@ pub struct LineHighlighter<'a> {
 impl<'a> LineHighlighter<'a> {
     pub fn new(
         line: &'a str,
-        cursor_style: Style,
+        cursor_cell: impl Into<CursorCellRender>,
         tab_len: u8,
         mask: Option<char>,
         select_style: Style,
@@ -119,7 +131,7 @@ impl<'a> LineHighlighter<'a> {
             boundaries: vec![],
             style_begin: Style::default(),
             cursor_at_end: false,
-            cursor_style,
+            cursor_cell: cursor_cell.into(),
             tab_len,
             mask,
             select_at_end: false,
@@ -139,9 +151,11 @@ impl<'a> LineHighlighter<'a> {
 
     pub fn cursor_line(&mut self, cursor_col: usize, style: Style) {
         if let Some((start, c)) = self.line.char_indices().nth(cursor_col) {
-            self.boundaries
-                .push((Boundary::Cursor(self.cursor_style), start));
-            self.boundaries.push((Boundary::End, start + c.len_utf8()));
+            if let CursorCellRender::Draw(cursor_style) = self.cursor_cell {
+                self.boundaries
+                    .push((Boundary::Cursor(cursor_style), start));
+                self.boundaries.push((Boundary::End, start + c.len_utf8()));
+            }
         } else {
             self.cursor_at_end = true;
         }
@@ -247,7 +261,7 @@ impl<'a> LineHighlighter<'a> {
             mut boundaries,
             tab_len,
             style_begin,
-            cursor_style,
+            cursor_cell,
             cursor_at_end,
             mask,
             select_at_end,
@@ -261,7 +275,12 @@ impl<'a> LineHighlighter<'a> {
                 spans.push(Span::styled(built, style_begin));
             }
             if cursor_at_end {
-                spans.push(Span::styled(" ", cursor_style));
+                let style = match cursor_cell {
+                    CursorCellRender::Draw(cursor_style) => cursor_style,
+                    CursorCellRender::Hidden if select_at_end => select_style,
+                    CursorCellRender::Hidden => style_begin,
+                };
+                spans.push(Span::styled(" ", style));
             } else if select_at_end {
                 spans.push(Span::styled(" ", select_style));
             }
@@ -296,7 +315,12 @@ impl<'a> LineHighlighter<'a> {
         }
 
         if cursor_at_end {
-            spans.push(Span::styled(" ", cursor_style));
+            let style = match cursor_cell {
+                CursorCellRender::Draw(cursor_style) => cursor_style,
+                CursorCellRender::Hidden if select_at_end => select_style,
+                CursorCellRender::Hidden => style_begin,
+            };
+            spans.push(Span::styled(" ", style));
         } else if select_at_end {
             spans.push(Span::styled(" ", select_style));
         }
@@ -322,7 +346,7 @@ mod tests {
         b.width = offset;
         let built = b.build(text);
         let want = offset + built.as_ref().width();
-        assert_eq!(b.width, want, "in={:?}, out={:?}", text, built); // Check post condition
+        assert_eq!(b.width, want, "in={text:?}, out={built:?}"); // Check post condition
         built
     }
 

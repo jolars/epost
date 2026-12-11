@@ -1,9 +1,12 @@
-use ratatui::layout::Alignment;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Alignment, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::Widget as _;
 use ratatui::widgets::{Block, Borders};
 use std::cmp;
 use std::fmt::Debug;
-use tui_textarea::{CursorMove, TextArea};
+use tui_textarea::{CursorMove, CursorRenderMode, TextArea, WrapMode};
 
 fn assert_undo_redo<T: Debug>(
     before_pos: (usize, usize),
@@ -32,6 +35,12 @@ fn assert_no_undo_redo<T: Debug>(t: &mut TextArea<'_>, context: T) {
     assert!(!t.redo(), "redo modification: {context:?}");
     assert_eq!(t.lines(), &buf, "buf after redo: {context:?}");
     assert_eq!(t.cursor(), pos, "pos after redo: {context:?}");
+}
+
+fn render_textarea(textarea: &TextArea<'_>, area: Rect) -> Buffer {
+    let mut buf = Buffer::empty(area);
+    textarea.render(area, &mut buf);
+    buf
 }
 
 #[test]
@@ -1621,6 +1630,7 @@ fn test_set_lines_preserves_non_content_configuration() {
     t.set_block(Block::default().borders(Borders::ALL).title("Input"));
     t.set_style(base_style);
     t.set_cursor_style(cursor_style);
+    t.set_cursor_render_mode(CursorRenderMode::Hidden);
     t.set_cursor_line_style(cursor_line_style);
     t.set_selection_style(selection_style);
     t.set_tab_length(8);
@@ -1642,6 +1652,7 @@ fn test_set_lines_preserves_non_content_configuration() {
     assert!(t.block().is_some());
     assert_eq!(t.style(), base_style);
     assert_eq!(t.cursor_style(), cursor_style);
+    assert_eq!(t.cursor_render_mode(), CursorRenderMode::Hidden);
     assert_eq!(t.cursor_line_style(), cursor_line_style);
     assert_eq!(t.selection_style(), selection_style);
     assert_eq!(t.tab_length(), 8);
@@ -1654,6 +1665,485 @@ fn test_set_lines_preserves_non_content_configuration() {
     assert_eq!(t.min_rows(), 2);
     assert_eq!(t.max_rows(), 6);
     assert_eq!(t.max_histories(), 3);
+}
+
+#[test]
+fn cursor_render_mode_defaults_to_cell() {
+    assert_eq!(
+        TextArea::default().cursor_render_mode(),
+        CursorRenderMode::Cell
+    );
+}
+
+#[test]
+fn set_cursor_render_mode_round_trips() {
+    let mut textarea = TextArea::default();
+    textarea.set_cursor_render_mode(CursorRenderMode::Hidden);
+    assert_eq!(textarea.cursor_render_mode(), CursorRenderMode::Hidden);
+
+    textarea.set_cursor_render_mode(CursorRenderMode::Cell);
+    assert_eq!(textarea.cursor_render_mode(), CursorRenderMode::Cell);
+}
+
+#[test]
+fn cell_mode_keeps_existing_cursor_rendering() {
+    let mut textarea = TextArea::from(["abc"]);
+    let cursor_style = Style::default().bg(Color::Red);
+    textarea.set_cursor_style(cursor_style);
+    textarea.set_cursor_line_style(Style::default());
+    textarea.move_cursor(CursorMove::Jump(0, 1));
+
+    let buf = render_textarea(&textarea, Rect::new(0, 0, 5, 1));
+
+    assert_eq!(buf[(1, 0)].symbol(), "b");
+    assert_eq!(buf[(1, 0)].style().bg, cursor_style.bg);
+}
+
+#[test]
+fn hidden_mode_does_not_draw_cursor_cell_inside_text() {
+    let mut textarea = TextArea::from(["abc"]);
+    textarea.set_cursor_style(Style::default().bg(Color::Red));
+    textarea.set_cursor_line_style(Style::default());
+    textarea.set_cursor_render_mode(CursorRenderMode::Hidden);
+    textarea.move_cursor(CursorMove::Jump(0, 1));
+
+    let buf = render_textarea(&textarea, Rect::new(0, 0, 5, 1));
+
+    assert_eq!(buf[(1, 0)].symbol(), "b");
+    assert_ne!(buf[(1, 0)].style().bg, Some(Color::Red));
+}
+
+#[test]
+fn hidden_mode_reserves_an_unstyled_cursor_space_at_line_end() {
+    let mut textarea = TextArea::from(["abc"]);
+    let cursor_style = Style::default().bg(Color::Red);
+    textarea.set_cursor_style(cursor_style);
+    textarea.set_cursor_line_style(Style::default());
+    textarea.set_cursor_render_mode(CursorRenderMode::Hidden);
+    textarea.move_cursor(CursorMove::End);
+
+    let buf = render_textarea(&textarea, Rect::new(0, 0, 5, 1));
+
+    assert_eq!(buf[(0, 0)].symbol(), "a");
+    assert_eq!(buf[(1, 0)].symbol(), "b");
+    assert_eq!(buf[(2, 0)].symbol(), "c");
+    assert_eq!(buf[(3, 0)].symbol(), " ");
+    assert_ne!(buf[(3, 0)].style().bg, cursor_style.bg);
+}
+
+#[test]
+fn hidden_mode_placeholder_does_not_draw_cursor_cell() {
+    let mut textarea = TextArea::default();
+    textarea.set_placeholder_text("Type here");
+    textarea.set_cursor_style(Style::default().bg(Color::Red));
+    textarea.set_cursor_render_mode(CursorRenderMode::Hidden);
+
+    let buf = render_textarea(&textarea, Rect::new(0, 0, 12, 1));
+
+    assert_eq!(buf[(0, 0)].symbol(), "T");
+    assert_eq!(
+        textarea.rendered_cursor_position(),
+        Some(Position { x: 0, y: 0 })
+    );
+}
+
+#[test]
+fn styled_placeholder_preserves_text_structure_and_legacy_accessors() {
+    let mut textarea = TextArea::default();
+    let base_style = Style::default().bg(Color::Blue);
+    let placeholder = Text::from_iter([
+        Line::from(vec![
+            Span::styled("Required: ", Style::default().fg(Color::Red)),
+            Span::styled("name", Style::default().fg(Color::Green)),
+        ]),
+        Line::raw("Second line"),
+    ])
+    .style(base_style);
+
+    textarea.set_styled_placeholder(placeholder.clone());
+
+    assert_eq!(textarea.placeholder(), &placeholder);
+    assert_eq!(textarea.placeholder_text(), "Required: ");
+    assert_eq!(textarea.placeholder_style(), Some(base_style));
+
+    textarea.set_placeholder_text("Plain");
+    assert_eq!(textarea.placeholder().lines, [Line::raw("Plain")]);
+    assert_eq!(textarea.placeholder_style(), Some(base_style));
+
+    textarea.set_placeholder_text("");
+    assert!(textarea.placeholder().lines.is_empty());
+    assert_eq!(textarea.placeholder_text(), "");
+    assert_eq!(textarea.placeholder_style(), None);
+}
+
+#[test]
+fn styled_placeholder_renders_spans_and_lines() {
+    let mut textarea = TextArea::default();
+    textarea.set_cursor_render_mode(CursorRenderMode::Hidden);
+    textarea.set_styled_placeholder(Text::from_iter([
+        Line::from(vec![
+            Span::styled("red", Style::default().fg(Color::Red)),
+            Span::styled("green", Style::default().fg(Color::Green)),
+        ]),
+        Line::styled("blue", Style::default().fg(Color::Blue)),
+    ]));
+
+    let buf = render_textarea(&textarea, Rect::new(0, 0, 12, 2));
+
+    assert_eq!(buf[(0, 0)].symbol(), "r");
+    assert_eq!(buf[(0, 0)].style().fg, Some(Color::Red));
+    assert_eq!(buf[(3, 0)].symbol(), "g");
+    assert_eq!(buf[(3, 0)].style().fg, Some(Color::Green));
+    assert_eq!(buf[(0, 1)].symbol(), "b");
+    assert_eq!(buf[(0, 1)].style().fg, Some(Color::Blue));
+}
+
+#[test]
+fn cell_cursor_keeps_styled_placeholder_spans() {
+    let mut textarea = TextArea::default();
+    let cursor_style = Style::default().bg(Color::Yellow);
+    textarea.set_cursor_style(cursor_style);
+    textarea.set_styled_placeholder(Line::from(vec![Span::styled(
+        "hint",
+        Style::default().fg(Color::Cyan),
+    )]));
+
+    let buf = render_textarea(&textarea, Rect::new(0, 0, 8, 1));
+
+    assert_eq!(buf[(0, 0)].symbol(), " ");
+    assert_eq!(buf[(0, 0)].style().bg, Some(Color::Yellow));
+    assert_eq!(buf[(1, 0)].symbol(), "h");
+    assert_eq!(buf[(1, 0)].style().fg, Some(Color::Cyan));
+}
+
+#[test]
+fn rendered_cursor_position_returns_none_before_first_render() {
+    let textarea = TextArea::default();
+    assert_eq!(textarea.rendered_cursor_position(), None);
+}
+
+#[test]
+fn rendered_cursor_position_after_default_render() {
+    let mut textarea = TextArea::from(["abc"]);
+    textarea.move_cursor(CursorMove::Jump(0, 2));
+
+    render_textarea(&textarea, Rect::new(10, 5, 20, 3));
+
+    assert_eq!(
+        textarea.rendered_cursor_position(),
+        Some(Position { x: 12, y: 5 })
+    );
+}
+
+#[test]
+fn rendered_cursor_position_accounts_for_block() {
+    let mut textarea = TextArea::from(["abc"]);
+    textarea.set_block(Block::default().borders(Borders::ALL));
+    textarea.move_cursor(CursorMove::Jump(0, 2));
+
+    render_textarea(&textarea, Rect::new(10, 5, 20, 5));
+
+    assert_eq!(
+        textarea.rendered_cursor_position(),
+        Some(Position { x: 13, y: 6 })
+    );
+}
+
+#[test]
+fn rendered_cursor_position_accounts_for_line_numbers() {
+    let mut textarea = TextArea::from(["abc"]);
+    textarea.set_line_number_style(Style::default());
+    textarea.move_cursor(CursorMove::Jump(0, 1));
+
+    render_textarea(&textarea, Rect::new(10, 5, 20, 3));
+
+    assert_eq!(
+        textarea.rendered_cursor_position(),
+        Some(Position { x: 14, y: 5 })
+    );
+}
+
+#[test]
+fn rendered_cursor_position_accounts_for_horizontal_scroll() {
+    let mut textarea = TextArea::from(["abcdefghi"]);
+    textarea.move_cursor(CursorMove::End);
+
+    render_textarea(&textarea, Rect::new(0, 0, 5, 1));
+
+    assert_eq!(
+        textarea.rendered_cursor_position(),
+        Some(Position { x: 4, y: 0 })
+    );
+}
+
+#[test]
+fn rendered_cursor_position_accounts_for_wrap() {
+    let mut textarea = TextArea::from(["abcdefghij"]);
+    textarea.set_wrap_mode(WrapMode::WordOrGlyph);
+    textarea.move_cursor(CursorMove::Jump(0, 7));
+
+    render_textarea(&textarea, Rect::new(4, 3, 5, 3));
+
+    assert_eq!(
+        textarea.rendered_cursor_position(),
+        Some(Position { x: 6, y: 4 })
+    );
+}
+
+#[test]
+fn rendered_cursor_position_is_visible_at_exact_wrapped_width() {
+    for mode in [WrapMode::Word, WrapMode::Glyph, WrapMode::WordOrGlyph] {
+        let mut textarea = TextArea::from(["abcde"]);
+        textarea.set_wrap_mode(mode);
+        textarea.set_cursor_render_mode(CursorRenderMode::Hidden);
+        textarea.move_cursor(CursorMove::End);
+
+        render_textarea(&textarea, Rect::new(0, 0, 5, 2));
+
+        assert_eq!(
+            textarea.rendered_cursor_position(),
+            Some(Position { x: 0, y: 1 }),
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn rendered_cursor_position_reserves_wrapped_caret_when_right_aligned() {
+    let mut textarea = TextArea::from(["abcd"]);
+    textarea.set_wrap_mode(WrapMode::Glyph);
+    textarea.set_cursor_render_mode(CursorRenderMode::Hidden);
+    textarea.set_alignment(Alignment::Right);
+    textarea.move_cursor(CursorMove::End);
+
+    render_textarea(&textarea, Rect::new(0, 0, 5, 1));
+
+    assert_eq!(
+        textarea.rendered_cursor_position(),
+        Some(Position { x: 4, y: 0 })
+    );
+}
+
+#[test]
+fn rendered_cursor_position_does_not_move_a_whitespace_run_to_the_next_row() {
+    for mode in [WrapMode::Word, WrapMode::WordOrGlyph] {
+        let mut textarea = TextArea::from(["abcd    "]);
+        textarea.set_wrap_mode(mode);
+        textarea.set_cursor_render_mode(CursorRenderMode::Hidden);
+        textarea.move_cursor(CursorMove::End);
+
+        render_textarea(&textarea, Rect::new(0, 0, 7, 2));
+
+        assert_eq!(
+            textarea.rendered_cursor_position(),
+            Some(Position { x: 1, y: 1 }),
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn rendered_cursor_position_returns_none_for_empty_area() {
+    let textarea = TextArea::default();
+
+    render_textarea(&textarea, Rect::new(0, 0, 0, 1));
+
+    assert_eq!(textarea.rendered_cursor_position(), None);
+}
+
+#[test]
+fn rendered_cursor_position_handles_wide_unicode() {
+    let mut textarea = TextArea::from(["aあb"]);
+    textarea.move_cursor(CursorMove::Jump(0, 2));
+
+    render_textarea(&textarea, Rect::new(0, 0, 10, 1));
+
+    assert_eq!(
+        textarea.rendered_cursor_position(),
+        Some(Position { x: 3, y: 0 })
+    );
+}
+
+#[test]
+fn rendered_cursor_position_handles_tabs() {
+    let mut textarea = TextArea::from(["a\tb"]);
+    textarea.move_cursor(CursorMove::Jump(0, 2));
+
+    render_textarea(&textarea, Rect::new(0, 0, 10, 1));
+
+    assert_eq!(
+        textarea.rendered_cursor_position(),
+        Some(Position { x: 4, y: 0 })
+    );
+}
+
+#[test]
+fn cursor_at_position_requires_a_rendered_inner_area() {
+    let mut textarea = TextArea::from(["abc"]);
+    assert_eq!(textarea.cursor_at_position(Position::new(0, 0)), None);
+
+    textarea.set_block(Block::default().borders(Borders::ALL));
+    render_textarea(&textarea, Rect::new(10, 5, 8, 3));
+
+    assert_eq!(textarea.cursor_at_position(Position::new(10, 6)), None);
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(11, 6)),
+        Some((0, 0))
+    );
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(13, 6)),
+        Some((0, 2))
+    );
+    assert_eq!(textarea.cursor_at_position(Position::new(11, 7)), None);
+}
+
+#[test]
+fn cursor_at_position_accounts_for_line_numbers() {
+    let lines = (0..10).map(|_| "abc").collect::<Vec<_>>();
+    let mut textarea = TextArea::from(lines);
+    textarea.set_line_number_style(Style::default());
+    render_textarea(&textarea, Rect::new(0, 0, 10, 3));
+
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(0, 0)),
+        Some((0, 0))
+    );
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(3, 0)),
+        Some((0, 0))
+    );
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(5, 0)),
+        Some((0, 1))
+    );
+}
+
+#[test]
+fn cursor_at_position_accounts_for_vertical_and_horizontal_scroll() {
+    let mut textarea = TextArea::from((0..10).map(|row| format!("row{row}abcdefgh")));
+    textarea.move_cursor(CursorMove::Jump(9, 11));
+    render_textarea(&textarea, Rect::new(4, 3, 5, 3));
+
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(4, 3)),
+        Some((7, 7))
+    );
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(8, 5)),
+        Some((9, 11))
+    );
+}
+
+#[test]
+fn cursor_at_position_composes_horizontal_scroll_and_line_numbers() {
+    let mut textarea = TextArea::from((0..10).map(|_| "abcdefghij"));
+    textarea.set_line_number_style(Style::default());
+    textarea.move_cursor(CursorMove::Jump(0, 10));
+    render_textarea(&textarea, Rect::new(0, 0, 6, 2));
+
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(0, 0)),
+        Some((0, 5))
+    );
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(5, 0)),
+        Some((0, 10))
+    );
+}
+
+#[test]
+fn cursor_at_position_follows_wrapped_rows_and_clamps_each_row() {
+    let mut textarea = TextArea::from(["abcdefghij"]);
+    textarea.set_wrap_mode(WrapMode::WordOrGlyph);
+    render_textarea(&textarea, Rect::new(2, 4, 5, 2));
+
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(4, 5)),
+        Some((0, 7))
+    );
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(6, 4)),
+        Some((0, 4))
+    );
+}
+
+#[test]
+fn cursor_at_position_handles_tabs_and_wide_unicode() {
+    let textarea = TextArea::from(["a中\tb"]);
+    render_textarea(&textarea, Rect::new(0, 0, 8, 1));
+
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(1, 0)),
+        Some((0, 1))
+    );
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(2, 0)),
+        Some((0, 1))
+    );
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(3, 0)),
+        Some((0, 2))
+    );
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(4, 0)),
+        Some((0, 3))
+    );
+}
+
+#[test]
+fn cursor_at_position_accounts_for_center_and_right_alignment() {
+    let mut textarea = TextArea::from(["abc"]);
+    textarea.set_cursor_render_mode(CursorRenderMode::Hidden);
+    textarea.set_alignment(Alignment::Center);
+    render_textarea(&textarea, Rect::new(0, 0, 9, 1));
+
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(2, 0)),
+        Some((0, 0))
+    );
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(4, 0)),
+        Some((0, 1))
+    );
+    assert_eq!(
+        textarea.rendered_cursor_position(),
+        Some(Position::new(3, 0))
+    );
+
+    textarea.move_cursor(CursorMove::Jump(0, 1));
+    textarea.set_alignment(Alignment::Right);
+    render_textarea(&textarea, Rect::new(0, 0, 9, 1));
+
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(5, 0)),
+        Some((0, 0))
+    );
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(7, 0)),
+        Some((0, 1))
+    );
+    assert_eq!(
+        textarea.rendered_cursor_position(),
+        Some(Position::new(7, 0))
+    );
+}
+
+#[test]
+fn cursor_at_position_clamps_blank_space_and_placeholder() {
+    let textarea = TextArea::from(["ab", "c"]);
+    render_textarea(&textarea, Rect::new(0, 0, 8, 4));
+    assert_eq!(
+        textarea.cursor_at_position(Position::new(7, 3)),
+        Some((1, 1))
+    );
+
+    let mut placeholder = TextArea::default();
+    placeholder.set_placeholder_text("Type here");
+    render_textarea(&placeholder, Rect::new(0, 0, 8, 2));
+    assert_eq!(
+        placeholder.cursor_at_position(Position::new(7, 1)),
+        Some((0, 0))
+    );
 }
 
 #[test]
@@ -1733,6 +2223,28 @@ fn test_delete_next_char() {
     t.test((0, 1), (0, 1, &["a", "c"], ""));
     t.test((0, 2), (0, 2, &["abc"], ""));
     t.test((1, 1), (1, 1, t.0, ""));
+}
+
+#[test]
+fn delete_next_char_consumes_zero_width_scalars() {
+    for text in ["\0\u{1}\0", "\u{301}\u{200d}", "a\u{301}b", "界🦀"] {
+        let mut textarea = TextArea::from([text]);
+        for (offset, ch) in text.char_indices() {
+            let before = textarea.lines().to_vec();
+            assert!(textarea.delete_next_char(), "{text:?} at {offset}");
+            assert_eq!(
+                textarea.lines(),
+                [text[offset + ch.len_utf8()..].to_owned()]
+            );
+            assert_eq!(textarea.cursor(), (0, 0));
+            let after = textarea.lines().to_vec();
+            assert!(textarea.undo());
+            assert_eq!(textarea.lines(), before);
+            assert!(textarea.redo());
+            assert_eq!(textarea.lines(), after);
+        }
+        assert!(!textarea.delete_next_char());
+    }
 }
 
 #[test]

@@ -3390,6 +3390,7 @@ mod tests {
             for (text, expected) in [
                 ("abcdefgh ijklmnop", vec!["abcdefgh", "ijklmnop", ""]),
                 ("abcdefgh   ijklmnop", vec!["abcdefgh", "ijklmnop", ""]),
+                ("abcdefgh \t ijklmnop", vec!["abcdefgh", "ijklmnop", ""]),
                 ("éééééééé next", vec!["éééééééé", "next", ""]),
                 ("界界界界 next", vec!["界 界 界 界", "next", ""]),
                 ("  one two three", vec!["  one", "two", "three"]),

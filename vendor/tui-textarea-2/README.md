@@ -6,145 +6,38 @@ tui-textarea-2
 [![Rust Clippy][clippy-badge]][clippy]
 [![coverage][codecov-badge]][codecov]
 
-[tui-textarea-2][crate] is a simple yet powerful text editor widget like <textarea> in HTML for [ratatui][].
-Multi-line text editor can be easily put as part of your TUI application.
+- [API documentation][doc]
+- [Features](#features)
+- [Installation](#installation)
+- [Examples](#examples)
+- [Minimal usage](#minimal-usage)
+- [Basic usage](#basic-usage)
+- [Advanced usage](#advanced-usage)
+- [Contributing](#contributing-to-tui-textarea-2)
+
+[tui-textarea-2][crate] is a simple yet powerful text editor widget like `<textarea>` in HTML for [ratatui][]. A multi-line text editor can be easily added to your TUI application.
+
+For the complete API reference, see the [tui-textarea-2 documentation on docs.rs][doc].
 
 > Maintained fork notice: this repository is maintained under `srothgan/tui-textarea` to keep compatibility updates moving (including ratatui 0.30+ support and maintenance fixes).
 
-Since this fork was created, it has added or integrated:
+## Features
 
-- Compatibility updates for current ratatui releases plus Rust 2024 / `rust-version = 1.85.0`
-- `TextArea::clear()` and custom highlight APIs
-- Unicode-aware soft-wrap modes via `WrapMode::{None, Word, Glyph, WordOrGlyph}`
-- Wrapped-line Up/Down cursor navigation that follows visual rows
-- Row measurement via `TextAreaMeasure`, `TextArea::measure()`, `set_min_rows()`, and `set_max_rows()`
-- Bulk whole-buffer replacement via `TextArea::set_lines()`
-
-**Features:**
-
-- Multi-line text editor widget with basic operations (insert/delete characters, auto scrolling, ...)
-- Emacs-like shortcuts (`C-n`/`C-p`/`C-f`/`C-b`, `M-f`/`M-b`, `C-a`/`C-e`, `C-h`/`C-d`, `C-k`, `M-<`/`M->`, ...)
-- Undo/Redo
-- Line number
-- Cursor line highlight
-- Unicode-aware soft wrap with visual-line cursor navigation
+- Multi-line editing with insertion, deletion, clearing, automatic scrolling, and whole-buffer replacement
+- Emacs-like shortcuts (`C-n`/`C-p`/`C-f`/`C-b`, `M-f`/`M-b`, `C-a`/`C-e`, `C-h`/`C-d`, `C-k`, `M-<`/`M->`, and more)
+- Backend-normalized keyboard input, including Shift+Tab (`BackTab`)
+- Undo and redo with optional word-sized coalescing for typing and backspace runs
+- Unicode-aware soft wrapping with word, glyph, and word-or-glyph modes plus visual-line cursor navigation
 - Dynamic row measurement for auto-sizing layouts
-- Bulk content replacement without rebuilding widget configuration
-- Search with regular expressions
-- Text selection
-- Custom highlighted ranges
-- Placeholder and masking support
-- Mouse scrolling
-- Yank support. Paste text deleted with `C-k`, `C-j`, ...
-- Backend agnostic. [crossterm][], [termion][], [termwiz][], and your own backend are all supported
-- Multiple textarea widgets in the same screen
-- Support [ratatui][]
-
-[Documentation][doc]
-
-## Examples
-
-Running `cargo run --example` in this repository can demonstrate usage of tui-textarea.
-
-For consistent GIF capture across the crossterm examples, set `TUI_TEXTAREA_RECORDING=1` for the default `120x30`
-terminal size or override it with `TUI_TEXTAREA_RECORDING_SIZE=<cols>x<rows>`. See
-[`examples/RECORDING.md`](./examples/RECORDING.md) for the recording workflow.
-
-### [`minimal`](./examples/minimal.rs)
-
-```sh
-cargo run --example minimal
-```
-
-Minimal usage with [crossterm][] support.
-
-<img src="https://raw.githubusercontent.com/rhysd/ss/master/tui-textarea/minimal.gif" width=539 height=172 alt="minimal example">
-
-### [`editor`](./examples/editor.rs)
-
-```sh
-cargo run --example editor --features search file.txt
-```
-
-Simple text editor to edit multiple files.
-
-<img src="https://raw.githubusercontent.com/rhysd/ss/master/tui-textarea/editor.gif" width=560 height=236 alt="editor example">
-
-### [`single_line`](./examples/single_line.rs)
-
-```sh
-cargo run --example single_line
-```
-
-Single-line input form with float number validation.
-
-<img src="https://raw.githubusercontent.com/rhysd/ss/master/tui-textarea/single_line.gif" width=539 height=92 alt="single line example">
-
-### [`split`](./examples/split.rs)
-
-```sh
-cargo run --example split
-```
-
-Two split textareas in a screen and switch them. An example for multiple textarea instances.
-
-<img src="https://raw.githubusercontent.com/rhysd/ss/master/tui-textarea/split.gif" width=539 height=124 alt="multiple textareas example">
-
-### [`variable`](./examples/variable.rs)
-
-```sh
-cargo run --example variable
-```
-
-Simple textarea with variable height driven by measured preferred rows.
-
-This example now sizes itself from `textarea.measure(width).preferred_rows`.
-
-### [`vim`](./examples/vim.rs)
-
-```sh
-cargo run --example vim
-```
-
-Vim-like modal text editor. Vim emulation is implemented as a state machine.
-
-<img src="https://raw.githubusercontent.com/rhysd/ss/master/tui-textarea/vim.gif" width=590 height=156 alt="Vim emulation example">
-
-### [`popup_placeholder`](./examples/popup_placeholder.rs)
-
-```sh
-cargo run --example popup_placeholder
-```
-
-Popup textarea with a placeholder text.
-
-<img src="https://raw.githubusercontent.com/rhysd/ss/master/tui-textarea/placepop.gif" width=446 height=220 alt="popup textarea with placeholder example">
-
-### [`password`](./examples/password.rs)
-
-```sh
-cargo run --example password
-```
-
-Password input form with masking text with ●.
-
-<img src="https://raw.githubusercontent.com/rhysd/ss/master/tui-textarea/password.gif" width=589 height=92 alt="password example">
-
-### [`termion`](./examples/termion.rs)
-
-```sh
-cargo run --example termion --no-default-features --features=termion
-```
-
-Minimal usage with [termion][] support.
-
-### [`termwiz`](./examples/termwiz.rs)
-
-```sh
-cargo run --example termwiz --no-default-features --features=termwiz
-```
-
-Minimal usage with [termwiz][] support.
+- Line numbers, cursor-line styling, text selection, and custom highlighted ranges
+- Regular-expression search through the optional `search` feature
+- Plain or styled multiline placeholders and text masking
+- Atomic ranges for caller-owned mentions, tokens, placeholders, and other indivisible editing spans
+- Yank support for pasting text deleted with `C-k`, `C-j`, and related operations
+- Native terminal cursor integration while keeping backend-specific cursor shape control outside the widget
+- Mouse scrolling and high-level cursor hit testing through `TextArea::cursor_at_position`
+- Multiple textarea widgets on the same screen
+- Backend-agnostic Ratatui support for [crossterm][], [termion][], [termwiz][], and custom backends
 
 ## Installation
 
@@ -156,7 +49,7 @@ ratatui = "*"
 tui-textarea = { package = "tui-textarea-2", version = "*" }
 ```
 
-If you need text search with regular expressions, enable `search` feature. It adds [regex crate][regex] as dependency.
+If you need text search with regular expressions, enable the `search` feature. It adds [regex crate][regex] as dependency.
 
 ```toml
 [dependencies]
@@ -164,8 +57,7 @@ ratatui = "*"
 tui-textarea = { package = "tui-textarea-2", version = "*", features = ["search"] }
 ```
 
-If you're using ratatui with [termion][] or [termwiz][], enable the `termion` or `termwiz` feature instead of
-`crossterm` feature.
+If you're using ratatui with [termion][] or [termwiz][], enable the `termion` or `termwiz` feature instead of the `crossterm` feature.
 
 ```toml
 [dependencies]
@@ -185,8 +77,129 @@ The following table shows feature names corresponding to the supported ratatui b
 |---------|----------------------------------|-----------------|-----------|--------------------|
 | ratatui | `crossterm` (enabled by default) | `termion`       | `termwiz` | `no-backend`       |
 
-In addition to above dependencies, you also need to install [crossterm][] or [termion][] or [termwiz][] to initialize
-your application and to receive key inputs.
+In addition to the dependencies above, you also need to install [crossterm][], [termion][], or [termwiz][] to initialize your application and receive key inputs.
+
+## Examples
+
+Running `cargo run --example` in this repository can demonstrate usage of tui-textarea.
+
+The repository includes a [Docker-based recording workflow](./examples/RECORDING.md) that rebuilds every crossterm example GIF from scripted terminal interactions.
+
+### [`minimal`](./examples/minimal.rs)
+
+```sh
+cargo run --example minimal
+```
+
+Minimal usage with [crossterm][] support.
+
+<img src="./assets/minimal.gif" width=600 alt="minimal example">
+
+### [`editor`](./examples/editor.rs)
+
+```sh
+cargo run --example editor --features search file.txt
+```
+
+Simple text editor to edit multiple files.
+
+<img src="./assets/editor.gif" width=600 alt="editor example">
+
+### [`single_line`](./examples/single_line.rs)
+
+```sh
+cargo run --example single_line
+```
+
+Single-line input form with float number validation.
+
+<img src="./assets/single_line.gif" width=600 alt="single line example">
+
+### [`split`](./examples/split.rs)
+
+```sh
+cargo run --example split
+```
+
+Two split textareas in a screen and switch them. An example for multiple textarea instances.
+
+<img src="./assets/split.gif" width=600 alt="multiple textareas example">
+
+### [`variable`](./examples/variable.rs)
+
+```sh
+cargo run --example variable
+```
+
+Auto-sized textarea driven by `textarea.measure(width).preferred_rows` and bounded with minimum and maximum row settings.
+
+<img src="./assets/variable.gif" width=600 alt="auto-sized textarea example">
+
+### [`vim`](./examples/vim.rs)
+
+```sh
+cargo run --example vim
+```
+
+Vim-like modal text editor. Vim emulation is implemented as a state machine.
+
+<img src="./assets/vim.gif" width=600 alt="Vim emulation example">
+
+### [`popup_placeholder`](./examples/popup_placeholder.rs)
+
+```sh
+cargo run --example popup_placeholder
+```
+
+Popup textarea with a multiline placeholder whose spans use independent styles.
+
+<img src="./assets/popup_placeholder.gif" width=600 alt="popup textarea with styled placeholder example">
+
+### [`password`](./examples/password.rs)
+
+```sh
+cargo run --example password
+```
+
+Password input form with masking text with ●.
+
+<img src="./assets/password.gif" width=600 alt="password example">
+
+### [`wrap`](./examples/wrap.rs)
+
+```sh
+cargo run --example wrap
+```
+
+Interactive comparison of word, glyph, and word-or-glyph soft wrapping with Unicode text, tabs, long tokens, and visual-row cursor navigation.
+
+<img src="./assets/wrap.gif" width=600 alt="soft wrapping example">
+
+### [`undo_coalescing`](./examples/undo_coalescing.rs)
+
+```sh
+cargo run --example undo_coalescing
+```
+
+Time-based undo grouping that starts a new undo step after a pause of at least 500 milliseconds.
+
+<img src="./assets/undo_coalescing.gif" width=600 alt="timed undo coalescing example">
+
+### [`termion`](./examples/termion.rs)
+
+```sh
+cargo run --example termion --no-default-features --features=termion
+```
+
+Minimal usage with [termion][] support.
+
+### [`termwiz`](./examples/termwiz.rs)
+
+```sh
+cargo run --example termwiz --no-default-features --features=termwiz
+```
+
+Minimal usage with [termwiz][] support.
 
 ## Minimal Usage
 
@@ -385,6 +398,26 @@ use ratatui::style::{Style, Modifier};
 textarea.set_cursor_line_style(Style::default());
 ```
 
+### Use a native terminal cursor
+
+By default, `TextArea` draws its cursor as a styled cell in the Ratatui buffer. This keeps existing rendering behavior
+unchanged. Applications that want a native terminal cursor, such as a blinking bar, can hide the drawn cursor and place
+the terminal cursor after rendering.
+
+```rust,ignore
+use tui_textarea::{CursorRenderMode, TextArea};
+
+textarea.set_cursor_render_mode(CursorRenderMode::Hidden);
+frame.render_widget(&textarea, area);
+
+if let Some(position) = textarea.rendered_cursor_position() {
+    frame.set_cursor_position(position);
+}
+```
+
+`tui-textarea-2` does not set backend-specific cursor shapes. Configure those in the application, for example with
+`crossterm::cursor::SetCursorStyle::BlinkingBar` during terminal setup and reset the shape during teardown.
+
 ### Configure tab width
 
 The default tab width is 4. To change it, use `TextArea::set_tab_length()` method. The following sets 2 to tab width.
@@ -408,12 +441,13 @@ textarea.set_wrap_mode(WrapMode::WordOrGlyph);
 Supported modes:
 
 - `WrapMode::None`: Disable soft wrap (default behavior).
-- `WrapMode::Word`: Wrap only at word boundaries.
+- `WrapMode::Word`: Prefer word boundaries and split oversized words at grapheme boundaries so text is never clipped.
 - `WrapMode::Glyph`: Wrap at grapheme boundaries.
-- `WrapMode::WordOrGlyph`: Wrap at word boundaries with grapheme fallback for long words.
+- `WrapMode::WordOrGlyph`: Compatibility name for `WrapMode::Word`, retained for existing source code and serialized values.
 
-When wrapping is enabled, `CursorMove::Up` and `CursorMove::Down` follow visual rows instead of jumping only between
-logical lines.
+When wrapping is enabled, the layout reserves a terminal cell for the caret and does not use horizontal scrolling. `CursorMove::Up` and `CursorMove::Down` follow visual rows instead of jumping only between logical lines. `WrapMode::None` continues to use the full width with horizontal scrolling.
+
+A wrapped textarea needs at least two editable terminal cells after borders and line numbers to display both a single-cell grapheme and the caret; wider graphemes require enough cells for their terminal display width.
 
 ### Measure preferred height
 
@@ -453,6 +487,32 @@ textarea.custom_highlight(
 
 Call `TextArea::clear_custom_highlight()` to remove all custom highlighted ranges.
 
+### Configure atomic ranges
+
+Applications can mark caller-parsed text spans as atomic with `TextArea::set_atomic_ranges()`. Atomic ranges use row and
+character-column coordinates, remain separate from rendering, and are cleared after successful content mutations so the
+application can recompute them from the new text.
+
+```rust,ignore
+use ratatui::style::{Color, Style};
+use tui_textarea::{AtomicRange, TextArea};
+
+let mut textarea = TextArea::from(["Send [[image:cat.png]] now"]);
+textarea.set_atomic_ranges([AtomicRange {
+    row: 0,
+    start_col: 5,
+    end_col: 22,
+}]);
+
+textarea.custom_highlight(
+    ((0, 5), (0, 22)),
+    Style::default().fg(Color::Yellow),
+    10,
+);
+```
+
+See [`atomic_ranges` example](./examples/atomic_ranges.rs) for a small caller-owned parsing flow.
+
 ### Configure max history size
 
 By default, past 50 modifications are stored as edit history. The history is used for undo/redo. To change how many past
@@ -467,6 +527,22 @@ Setting 0 disables undo/redo.
 ```rust,ignore
 textarea.set_max_histories(0);
 ```
+
+### Coalesce undo steps while typing
+
+By default, each inserted or deleted character is a separate undo step. To undo a word at a time instead, enable
+coalescing with `TextArea::set_undo_coalescing()`.
+
+```rust,ignore
+textarea.set_undo_coalescing(true);
+```
+
+A run covers characters of one class, so undo stops at the same boundaries as `TextArea::delete_word()` and
+`CursorMove::WordForward`. Typing `foo();bar()` undoes as `foo`, `();`, `bar`, `()`. Trailing whitespace joins the run
+that it ends, and consecutive spaces or tabs stay in that same run, so undo never stops on a dangling separator.
+
+A pause of 500 milliseconds or more also ends a run, so text typed in separate sittings stays separate. A newline, a
+cursor move, a paste, a range deletion, or a change between insertion and deletion ends a run as well.
 
 ### Text search with regular expressions
 
@@ -557,6 +633,8 @@ notify how to move the cursor.
 | `textarea.clear()`                                   | Clear all text                                  |
 | `textarea.undo()`                                    | Undo                                            |
 | `textarea.redo()`                                    | Redo                                            |
+| `textarea.set_undo_coalescing(enabled)`              | Group typing into word-sized undo steps         |
+| `textarea.undo_coalescing()`                         | Check whether undo coalescing is enabled        |
 | `textarea.copy()`                                    | Copy selected text                              |
 | `textarea.cut()`                                     | Cut selected text                               |
 | `textarea.paste()`                                   | Paste yanked text                               |
@@ -569,6 +647,11 @@ notify how to move the cursor.
 | `textarea.select_all()`                              | Select entire text                              |
 | `textarea.custom_highlight(range, style, priority)`  | Add a custom highlighted range                  |
 | `textarea.clear_custom_highlight()`                  | Clear all custom highlights                     |
+| `textarea.set_atomic_ranges(ranges)`                 | Set caller-owned indivisible text spans         |
+| `textarea.try_set_atomic_ranges(ranges)`             | Validate and set atomic ranges without panics   |
+| `textarea.clear_atomic_ranges()`                     | Clear all atomic ranges                         |
+| `textarea.atomic_ranges()`                           | Get configured atomic ranges                    |
+| `textarea.delete_atomic_range_at_cursor(direction)`  | Delete an atom at the cursor as one edit        |
 | `textarea.move_cursor(CursorMove::Forward)`          | Move cursor forward by one character            |
 | `textarea.move_cursor(CursorMove::Back)`             | Move cursor backward by one character           |
 | `textarea.move_cursor(CursorMove::Up)`               | Move cursor up by one line                      |
@@ -615,6 +698,9 @@ Useful state/configuration helpers:
 | `textarea.remove_block()`                | Remove block chrome                                         |
 | `textarea.set_line_number_style(style)`  | Enable or restyle line numbers                              |
 | `textarea.remove_line_number()`          | Disable line numbers                                        |
+| `textarea.set_cursor_render_mode(mode)`  | Draw or hide the textarea-owned cursor cell                 |
+| `textarea.cursor_render_mode()`          | Read the current cursor render mode                         |
+| `textarea.rendered_cursor_position()`    | Get the last rendered terminal cursor position              |
 | `textarea.set_placeholder_text(text)`    | Set or disable placeholder text                             |
 | `textarea.set_placeholder_style(style)`  | Change placeholder style                                    |
 | `textarea.set_mask_char(ch)`             | Enable character masking                                    |
@@ -760,6 +846,12 @@ Values of the following types can be serialized/deserialized:
 - `CursorMove`
 - `Scrolling`
 - `WrapMode`
+- `AtomicRange`
+- `AtomicCursorBias`
+- `AtomicDeleteDirection`
+- `AtomicRangeError`
+- `RejectedAtomicRange`
+- `AtomicRangeRejectReason`
 
 Here is an example for deserializing key input from JSON using [serde_json][].
 
@@ -787,9 +879,7 @@ println!("{input:?}");
 
 ## Minimum Supported Rust Version
 
-MSRV of this crate is Rust 1.85.0 because the crate uses Rust 2024 edition.
-
-This crate targets Rust 1.85.0 regardless of which supported ratatui backend feature you enable.
+The minimum supported Rust version is 1.88.0 regardless of which supported Ratatui backend feature you enable. Every pull request is verified on that exact toolchain, and additionally built and tested on current stable.
 
 ## Versioning
 

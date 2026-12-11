@@ -25,7 +25,7 @@ base64 = "0.23"
 tui-term = "0.3.4"
 portable-pty = "0.9.0"
 vt100 = "0.16.2"
-tui-textarea = { package = "tui-textarea-2", version = "0.11", default-features = false, features = ["crossterm", "ratatui"] }
+tui-textarea = { package = "tui-textarea-2", version = "0.14", default-features = false, features = ["crossterm", "ratatui"] }
 notify = "8"
 nucleo-matcher = "0.3"
 mime_guess = { version = "2", default-features = false }
@@ -37,6 +37,6 @@ env_logger = "0.11.10"
 [dev-dependencies]
 insta = { version = "1", features = ["yaml"] }
 
-# Keep the wrapped end-of-line caret visible until the fix is released upstream.
+# Preserve compose wrapping and caret placement (see vendor/tui-textarea-2/EPOST.md).
 [patch.crates-io]
 tui-textarea-2 = { path = "vendor/tui-textarea-2" }
