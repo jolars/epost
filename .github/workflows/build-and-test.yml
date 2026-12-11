@@ -17,14 +17,30 @@ jobs:
     # Linux-only by design: the app reads maildirs, drives inotify, and
     # shells out to mbsync / msmtp. See DESIGN.md.
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --all-targets --verbose
       - name: Test
         run: cargo test --verbose
+
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install minimum supported Rust
+        run: |
+          msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')
+          rustup toolchain install "$msrv" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+      - name: Test on MSRV
+        run: cargo test --locked --all-targets --all-features
 
   nix:
     name: nix build
