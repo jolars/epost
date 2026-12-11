@@ -79,7 +79,7 @@ pub struct Instance {
     worker: Option<JoinHandle<()>>,
     // Keep the lock file open until the listener has stopped and its socket
     // has been removed. A later instance may then reclaim a stale socket.
-    _lock: File,
+    lock: File,
 }
 
 impl Instance {
@@ -127,7 +127,7 @@ impl Instance {
             path: path.to_owned(),
             stop,
             worker: Some(worker),
-            _lock: lock,
+            lock,
         }))
     }
 }
@@ -156,6 +156,10 @@ impl Drop for Instance {
             let _ = worker.join();
         }
         let _ = fs::remove_file(&self.path);
+        // A forked child may still hold a copy of the descriptor until exec.
+        if let Err(e) = self.lock.unlock() {
+            log::warn!("failed to release instance lock: {e}");
+        }
     }
 }
 
@@ -197,8 +201,11 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        // A forked child can keep the lock descriptor open until it execs.
+        let inherited_lock = first.lock.try_clone().unwrap();
         drop(first);
         let _next = Instance::start(&path, tx).unwrap().unwrap();
+        drop(inherited_lock);
         assert!(forward(&path, "mailto:second@example.com").unwrap());
     }
 
