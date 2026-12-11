@@ -9,5 +9,11 @@
       "matchUpdateTypes": ["minor", "patch"],
       "matchIsBreaking": false,
       "groupName": "Cargo dependencies"
-    } ]
+    },
+    {
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["html5ever", "markup5ever_rcdom"],
+      "groupName": "HTML parser dependencies"
+    }
+  ]
 }
