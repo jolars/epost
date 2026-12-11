@@ -61,7 +61,7 @@ pub fn parse(html: &str) -> Vec<Block> {
 
 fn find_body(node: &Handle) -> Option<Handle> {
     if let NodeData::Element { name, .. } = &node.data
-        && name.local.as_ref() == "body"
+        && AsRef::<str>::as_ref(&name.local) == "body"
     {
         return Some(node.clone());
     }
@@ -190,7 +190,7 @@ fn walk_block_element(tag: &str, node: &Handle, out: &mut Vec<Block>) {
             let mut items: Vec<Vec<Block>> = Vec::new();
             for child in node.children.borrow().iter() {
                 if let NodeData::Element { name, .. } = &child.data
-                    && name.local.as_ref() == "li"
+                    && AsRef::<str>::as_ref(&name.local) == "li"
                 {
                     let mut item_blocks: Vec<Block> = Vec::new();
                     walk_blocks(child, &mut item_blocks);
@@ -422,7 +422,7 @@ fn read_img_attrs(node: &Handle) -> (Option<String>, String) {
 fn read_attr(node: &Handle, key: &str) -> Option<String> {
     if let NodeData::Element { attrs, .. } = &node.data {
         for a in attrs.borrow().iter() {
-            if a.name.local.as_ref() == key {
+            if AsRef::<str>::as_ref(&a.name.local) == key {
                 return Some(a.value.to_string());
             }
         }
