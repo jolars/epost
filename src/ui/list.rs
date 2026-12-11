@@ -4,7 +4,7 @@ use crate::ui::app::{InboxScreen, Pane, ScanState};
 use crate::ui::search::SearchKind;
 use crate::ui::style::{pane_block, pane_scrollbar};
 use crate::ui::width::{disp_w, truncate_pad, truncate_to};
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -77,7 +77,7 @@ pub fn draw(f: &mut Frame, area: Rect, inbox: &mut InboxScreen) {
             let height = (area.height.saturating_sub(2) as usize).max(1);
             let row_width = (area.width.saturating_sub(2) as usize)
                 .saturating_sub(disp_w(LIST_HIGHLIGHT_SYMBOL));
-            let now = Zoned::now();
+            let now = ZonedDateTime::now();
             let selected = selected_in.min(rows.len() - 1);
             let offset = clamp_offset(initial_offset, selected, height, rows.len());
             let end = (offset + height).min(rows.len());
@@ -224,7 +224,7 @@ fn draw_search(
             };
             let row_width = (area.width.saturating_sub(2) as usize)
                 .saturating_sub(disp_w(LIST_HIGHLIGHT_SYMBOL));
-            let now = Zoned::now();
+            let now = ZonedDateTime::now();
             let items: Vec<ListItem> = s
                 .results
                 .iter()
@@ -264,7 +264,7 @@ fn render_search_row(
     row: &MessageRow,
     show_account: bool,
     width: usize,
-    now: &Zoned,
+    now: &ZonedDateTime,
 ) -> Line<'static> {
     let MessageRow {
         date,
@@ -334,7 +334,7 @@ fn render_search_row(
     ])
 }
 
-fn render_row(t: &ThreadedRow, width: usize, now: &Zoned) -> Line<'static> {
+fn render_row(t: &ThreadedRow, width: usize, now: &ZonedDateTime) -> Line<'static> {
     let MessageRow {
         date,
         from_addr,
@@ -419,14 +419,14 @@ fn flag_spans(flagged: bool, replied: bool) -> (Span<'static>, Span<'static>) {
 /// - today → 24h clock (`14:15`)
 /// - earlier this year → abbreviated month + day (`May 2`)
 /// - a previous year → year + full month + day (`2025 April 9`)
-fn format_date(unix: i64, now: &Zoned) -> String {
+fn format_date(unix: i64, now: &ZonedDateTime) -> String {
     if unix <= 0 {
         return "·".to_string(); // placeholder; right-flushed, so width-agnostic
     }
     let Ok(ts) = Timestamp::from_second(unix) else {
         return "·".to_string();
     };
-    let z = ts.to_zoned(now.time_zone().clone());
+    let z = ts.to_zoned_datetime(now.time_zone().clone());
     if z.date() == now.date() {
         format!("{:02}:{:02}", z.hour(), z.minute())
     } else if z.year() == now.year() {
@@ -464,10 +464,10 @@ mod tests {
     use super::*;
     use jiff::tz::TimeZone;
 
-    fn utc_now(unix: i64) -> Zoned {
+    fn utc_now(unix: i64) -> ZonedDateTime {
         Timestamp::from_second(unix)
             .unwrap()
-            .to_zoned(TimeZone::UTC)
+            .to_zoned_datetime(TimeZone::UTC)
     }
 
     #[test]
