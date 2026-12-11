@@ -10,7 +10,7 @@ anyhow = "1"
 thiserror = "1"
 clap = { version = "4", features = ["derive"] }
 directories = "5"
-ratatui = "0.30.0"
+ratatui = "0.30.2"
 crossterm = "0.29.0"
 rusqlite = { version = "0.41", features = ["bundled"] }
 mail-parser = "0.11.3"

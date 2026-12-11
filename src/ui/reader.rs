@@ -2365,6 +2365,7 @@ fn _force_use(_inbox: &InboxScreen, _mode: Mode, _parsed: &ParsedBody) {}
 mod tests {
     use super::*;
     use crate::mail::html;
+    use ratatui::buffer::CellDiffOption;
 
     fn inbox_with_recipients(recipients: &str) -> (tempfile::TempDir, InboxScreen) {
         use crate::mail::parse;
@@ -3093,7 +3094,11 @@ mod tests {
         // on them (flagging them skip made the cursor vanish over links).
         for (x, ch) in (5..9).zip("lick".chars()) {
             let cell = buf.cell((x, 0)).expect("interior link cell");
-            assert!(!cell.skip, "interior cell {x} should not be skipped");
+            assert_ne!(
+                cell.diff_option,
+                CellDiffOption::Skip,
+                "interior cell {x} should not be skipped"
+            );
             assert_eq!(cell.symbol(), ch.to_string(), "interior cell {x} glyph");
         }
         // The cell right after the link ("done"'s leading space at col 9)
