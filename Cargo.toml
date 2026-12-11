@@ -24,7 +24,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 base64 = "0.23"
 tui-term = "0.3.4"
 portable-pty = "0.9.0"
-vt100 = "0.16.2"
+vt100 = "0.18.0"
 tui-textarea = { package = "tui-textarea-2", version = "0.14", default-features = false, features = ["crossterm", "ratatui"] }
 notify = "8"
 nucleo-matcher = "0.3"
