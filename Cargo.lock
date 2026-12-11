@@ -3151,7 +3151,9 @@ dependencies = [
 
 [[package]]
 name = "tui-textarea-2"
-version = "0.11.0"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "538fed19b50b4503bc9cec7d65f33fe39a85fa385f9274c51f951382cafe239a"
 dependencies = [
  "crossterm",
  "portable-atomic",
@@ -4018,3 +4020,7 @@ checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
  "zune-core",
 ]
+
+[[patch.unused]]
+name = "tui-textarea-2"
+version = "0.11.0"
