@@ -14,7 +14,7 @@ directories = "5"
 ratatui = "0.30.2"
 crossterm = "0.29.0"
 rusqlite = { version = "0.44", features = ["bundled"] }
-mail-parser = "0.11.3"
+mail-parser = "1.0.0"
 mail-builder = "0.5"
 html5ever = "0.40"
 markup5ever_rcdom = "0.40"
