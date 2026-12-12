@@ -731,7 +731,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "tempfile",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "toml",
  "tui-term",
  "tui-textarea-2",
