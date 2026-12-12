@@ -25,7 +25,7 @@ base64 = "0.23"
 tui-term = "0.3.4"
 portable-pty = "0.9.0"
 tui-textarea = { package = "tui-textarea-2", version = "0.14", default-features = false, features = ["crossterm", "ratatui"] }
-notify = "8"
+notify = "9"
 nucleo-matcher = "0.3"
 mime_guess = { version = "2", default-features = false }
 unicode-width = "0.2"
