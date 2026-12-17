@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use mail_parser::{MessageParser, MimeHeaders, PartType};
+use mail_parser::{AddressList, Mailbox, MessageParser, MessagePart, PartKind};
 
 #[derive(Debug, Clone)]
 pub struct Headers {
@@ -57,35 +57,34 @@ pub fn parse_body(bytes: &[u8]) -> Body {
     let Some(msg) = MessageParser::default().parse(bytes) else {
         return Body::default();
     };
-    // body_html / body_text synthesise the other type on the fly. We only
-    // want what was actually present, so check the part type directly.
-    let html = msg.html_bodies().find_map(|p| match &p.body {
-        PartType::Html(s) => Some(s.as_ref().to_string()),
-        _ => None,
-    });
-    let plain = msg.text_bodies().find_map(|p| match &p.body {
-        PartType::Text(s) => Some(s.as_ref().to_string()),
-        _ => None,
-    });
+    // The parser may include a part in both body lists as a fallback.
+    // Keep only the original MIME type in each list.
+    let html = msg
+        .html_body()
+        .find(|part| matches!(part.kind(), PartKind::Html))
+        .and_then(|part| part.text())
+        .map(|text| text.into_owned());
+    let plain = msg
+        .text_body()
+        .find(|part| matches!(part.kind(), PartKind::Text))
+        .and_then(|part| part.text())
+        .map(|text| text.into_owned());
 
     let mut cid_parts = HashMap::new();
-    for part in msg.parts.iter() {
+    // Content-IDs in attached messages belong to those messages.
+    for part in msg.root().parts() {
         let Some(raw_cid) = part.content_id() else {
             continue;
         };
         let cid = strip_cid_brackets(raw_cid).to_string();
-        let bytes: Vec<u8> = match &part.body {
-            PartType::Binary(b) | PartType::InlineBinary(b) => b.as_ref().to_vec(),
-            PartType::Text(s) | PartType::Html(s) => s.as_bytes().to_vec(),
-            _ => continue,
-        };
-        cid_parts.insert(cid, bytes);
+        if !part.is_message() && !part.is_multipart() {
+            cid_parts.insert(cid, part_bytes(&part));
+        }
     }
 
     let mut attachments: Vec<Attachment> = Vec::new();
     for (i, part) in msg.attachments().enumerate() {
-        // Skip nested message/* parts and any zero-byte oddities — neither
-        // is useful for "save to disk" / "open in viewer". Inline image
+        // Skip nested messages and multipart containers. Inline image
         // parts (which mail-parser may also surface via attachments())
         // are already exposed through cid_parts; gate them out by
         // Content-Disposition.
@@ -110,7 +109,7 @@ pub fn parse_body(bytes: &[u8]) -> Body {
             .unwrap_or_else(|| format!("attachment-{}", i + 1));
         attachments.push(Attachment {
             filename,
-            bytes: part.contents().to_vec(),
+            bytes: part_bytes(&part),
         });
     }
 
@@ -122,6 +121,15 @@ pub fn parse_body(bytes: &[u8]) -> Body {
         plain,
         cid_parts,
         attachments,
+    }
+}
+
+fn part_bytes(part: &MessagePart<'_>) -> Vec<u8> {
+    // Text parts are stored as UTF-8, including when the original used
+    // a different charset. Binary parts only need transfer decoding.
+    match part.text() {
+        Some(text) => text.into_owned().into_bytes(),
+        None => part.decoded().into_owned(),
     }
 }
 
@@ -148,8 +156,14 @@ pub fn parse_headers(bytes: &[u8]) -> Option<Headers> {
         .filter(|t| *t > 0)
         .unwrap_or(0);
 
-    let from = msg.from().and_then(|addrs| format_addr(addrs.first()?));
-    let reply_to = msg.reply_to().and_then(|addrs| format_addr(addrs.first()?));
+    let from = msg
+        .from()
+        .and_then(|addrs| addrs.first())
+        .and_then(format_addr);
+    let reply_to = msg
+        .reply_to()
+        .and_then(|addrs| addrs.first())
+        .and_then(format_addr);
     let to = collect_addrs(msg.to());
     let cc = collect_addrs(msg.cc());
     let bcc = collect_addrs(msg.bcc());
@@ -158,13 +172,12 @@ pub fn parse_headers(bytes: &[u8]) -> Option<Headers> {
 
     let in_reply = msg
         .in_reply_to()
-        .as_text_list()
-        .and_then(|v| v.first().map(|s| s.to_string()));
+        .and_then(|ids| ids.first())
+        .map(str::to_owned);
 
     let refs = msg
         .references()
-        .as_text_list()
-        .map(|v| v.iter().map(|s| s.to_string()).collect())
+        .map(|ids| ids.iter().map(str::to_owned).collect())
         .unwrap_or_default();
 
     Some(Headers {
@@ -181,22 +194,20 @@ pub fn parse_headers(bytes: &[u8]) -> Option<Headers> {
     })
 }
 
-fn format_addr(a: &mail_parser::Addr) -> Option<String> {
-    let name = a.name().map(|s| s.to_string());
-    let addr = a.address().map(|s| s.to_string());
-    match (name, addr) {
-        (Some(n), Some(a)) => Some(format!("{n} <{a}>")),
-        (None, Some(a)) => Some(a),
-        (Some(n), None) => Some(n),
+fn format_addr(mailbox: Mailbox<'_>) -> Option<String> {
+    match (mailbox.name(), mailbox.address()) {
+        (Some(name), Some(addr)) => Some(format!("{name} <{addr}>")),
+        (None, Some(addr)) => Some(addr.to_owned()),
+        (Some(name), None) => Some(name.to_owned()),
         (None, None) => None,
     }
 }
 
-fn collect_addrs(field: Option<&mail_parser::Address<'_>>) -> Vec<String> {
+fn collect_addrs(field: Option<AddressList<'_>>) -> Vec<String> {
     let Some(addrs) = field else {
         return Vec::new();
     };
-    addrs.iter().filter_map(format_addr).collect()
+    addrs.mailboxes().filter_map(format_addr).collect()
 }
 
 #[cfg(test)]
@@ -319,6 +330,14 @@ Content-Transfer-Encoding: base64\r\n\
 Content-ID: <logo@x>\r\n\
 \r\n\
 aGVsbG8=\r\n\
+--bnd\r\n\
+Content-Type: message/rfc822\r\n\
+\r\n\
+From: nested@example.com\r\n\
+Content-Type: image/png\r\n\
+Content-ID: <logo@x>\r\n\
+\r\n\
+nested image bytes\r\n\
 --bnd--\r\n";
 
     #[test]
@@ -326,7 +345,8 @@ aGVsbG8=\r\n\
         let body = parse_body(MULTIPART_WITH_CID);
         assert!(body.html.as_deref().unwrap_or("").contains("cid:logo@x"));
         let part = body.cid_parts.get("logo@x").expect("cid part");
-        assert_eq!(part.as_slice(), b"hello"); // base64-decoded
+        // The attached message reuses this Content-ID in its own scope.
+        assert_eq!(part.as_slice(), b"hello");
     }
 
     const PLAIN_ONLY: &[u8] = b"\

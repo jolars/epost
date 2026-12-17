@@ -1237,7 +1237,7 @@ mod tests {
 
     #[test]
     fn serialize_with_attachments_is_multipart_mixed() {
-        use mail_parser::{MessageParser, MimeHeaders};
+        use mail_parser::MessageParser;
         use std::io::Write;
         use tempfile::Builder;
 
@@ -1265,7 +1265,7 @@ mod tests {
         assert_eq!(ct.ctype(), "multipart");
         assert_eq!(ct.subtype(), Some("mixed"));
         // Expect at least the text body + the attachment.
-        let attachment_count = parsed.attachment_count();
+        let attachment_count = parsed.attachments().len();
         assert!(
             attachment_count >= 1,
             "expected >=1 attachment, got {attachment_count}"

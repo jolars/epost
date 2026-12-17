@@ -2,7 +2,7 @@
 name = "epost"
 version = "0.0.1"
 edition = "2024"
-rust-version = "1.95.0"
+rust-version = "1.98.0"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -14,7 +14,7 @@ directories = "6"
 ratatui = "0.30.2"
 crossterm = "0.29.0"
 rusqlite = { version = "0.44", features = ["bundled"] }
-mail-parser = "0.11.3"
+mail-parser = "1.0.6"
 mail-builder = "2.0"
 html5ever = "0.40"
 markup5ever_rcdom = "0.40"
