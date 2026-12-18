@@ -31,6 +31,7 @@ pub struct SearchPicker {
     pub selected: usize,
     offset: usize,
     results: Vec<MessageRow>,
+    has_published_results: bool,
     state: Option<SearchState>,
     match_rx: Option<Receiver<MatchResult>>,
     match_error: Option<String>,
@@ -77,6 +78,7 @@ impl SearchPicker {
             selected: 0,
             offset: 0,
             results: Vec::new(),
+            has_published_results: false,
             state: None,
             match_rx: Some(match_rx),
             match_error: None,
@@ -130,6 +132,7 @@ impl SearchPicker {
                 match result {
                     Ok(state) => {
                         if state.query.as_str() == self.query.as_str() {
+                            self.has_published_results = true;
                             self.results = state
                                 .results
                                 .iter()
@@ -414,10 +417,13 @@ fn draw_query(f: &mut Frame, area: Rect, query: &TextInput) {
 }
 
 fn draw_results(f: &mut Frame, area: Rect, picker: &mut SearchPicker) {
-    let title = if picker.match_rx.is_some() {
-        " Results · searching… ".into()
-    } else {
+    // Keep the title and empty state tied to the last published results.
+    // Most matches finish within a frame or two, so showing an in-flight
+    // label on every keystroke makes the pane border visibly flicker.
+    let title = if picker.has_published_results {
         format!(" Results ({}) ", picker.results.len())
+    } else {
+        " Results ".into()
     };
     let block = pane_block(&title, true);
     picker.results_inner = block.inner(area);
@@ -431,10 +437,10 @@ fn draw_results(f: &mut Frame, area: Rect, picker: &mut SearchPicker) {
         let message = picker
             .match_error
             .as_deref()
-            .unwrap_or(if picker.match_rx.is_some() {
-                "Searching…"
-            } else {
+            .unwrap_or(if picker.has_published_results {
                 "No matches"
+            } else {
+                "Searching…"
             });
         f.render_widget(Paragraph::new(message).block(block), area);
         return;
@@ -666,6 +672,59 @@ mod tests {
         assert_eq!(app.inbox().selected, 2);
         assert_eq!(app.inbox().focus, Pane::Reader);
         assert!(app.inbox().search_picker.is_none());
+    }
+
+    #[test]
+    fn result_pane_keeps_its_last_frame_while_matching() {
+        let (_dir, mut app, cfg) = fixture();
+        press(&mut app, &cfg, KeyCode::Char('/'));
+        let mut terminal = Terminal::new(TestBackend::new(72, 10)).unwrap();
+        let render = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+            let picker = app.inbox_mut().search_picker.as_mut().unwrap();
+            terminal
+                .draw(|f| draw_results(f, f.area(), picker))
+                .unwrap();
+            terminal.backend().buffer().clone()
+        };
+        let text = |buffer: &ratatui::buffer::Buffer| {
+            buffer
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let set_query = |app: &mut App, query: &str| {
+            let picker = app.inbox_mut().search_picker.as_mut().unwrap();
+            picker.query = TextInput::from_string(query);
+            picker.query_changed();
+        };
+        let settled = |app: &App| {
+            app.inbox()
+                .search_picker
+                .as_ref()
+                .is_some_and(|p| p.match_rx.is_none())
+        };
+
+        let initial = render(&mut app, &mut terminal);
+        assert!(text(&initial).contains("Searching…"));
+        set_query(&mut app, "zzzzzzzzzzzz");
+        wait_until(&mut app, settled);
+        let empty = render(&mut app, &mut terminal);
+        assert!(text(&empty).contains("Results (0)"));
+        assert!(text(&empty).contains("No matches"));
+
+        set_query(&mut app, "beta");
+        // Draw before draining the worker response, even if it already ran.
+        assert_eq!(render(&mut app, &mut terminal), empty);
+        wait_until(&mut app, settled);
+        let matching = render(&mut app, &mut terminal);
+        assert!(text(&matching).contains("Results (1)"));
+        assert!(text(&matching).contains("Beta report"));
+
+        set_query(&mut app, "zzzzzzzzzzzz");
+        assert_eq!(render(&mut app, &mut terminal), matching);
+        wait_until(&mut app, settled);
+        assert_eq!(render(&mut app, &mut terminal), empty);
     }
 
     #[test]
