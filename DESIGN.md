@@ -398,7 +398,8 @@ regions plus a single-row status/cmdline at the bottom:
 - **Search picker:** `/` opens a modal popup across the configured search
   folders and `g/` searches the current conversation view. Search supports
   composable filters for waiting, sent, unread, flagged, sender, and subject.
-  Results are beside the
+  Ctrl-G switches between the fuzzy query and a separate filter input; both
+  inputs contribute to the same asynchronous match. Results are beside the
   preview in wide terminals and above it in narrow terminals. Matching and
   preview parsing run on workers. Previewing a result does not mark it seen.
   Escape dismisses the picker, preserving the underlying view. Enter opens

@@ -844,8 +844,14 @@ fn command(app: &mut App, cfg: &Config, k: KeyEvent) {
 
 /// The search picker captures text independently of the underlying inbox.
 fn search(app: &mut App, cfg: &Config, k: KeyEvent) {
+    if k.code == KeyCode::Char('g') && k.modifiers.contains(KeyModifiers::CONTROL) {
+        if let Some(picker) = app.inbox_mut().search_picker.as_mut() {
+            picker.toggle_filter_mode();
+        }
+        return;
+    }
     if let Some(picker) = app.inbox_mut().search_picker.as_mut()
-        && let Some(shortcut) = picker.query.paste_prefix.handle(k, false)
+        && let Some(shortcut) = picker.active_input_mut().paste_prefix.handle(k, false)
     {
         if let crate::ui::paste::Shortcut::Read(placement) = shortcut {
             crate::ui::paste::request(app, cfg, placement);
@@ -870,9 +876,15 @@ fn search(app: &mut App, cfg: &Config, k: KeyEvent) {
                 }
                 KeyCode::PageDown => picker.preview_page(true),
                 KeyCode::PageUp => picker.preview_page(false),
-                KeyCode::Backspace if picker.query.is_empty() => app.exit_search_cancel(),
+                KeyCode::Backspace
+                    if !picker.filtering()
+                        && picker.query.is_empty()
+                        && picker.filter_query.is_empty() =>
+                {
+                    app.exit_search_cancel()
+                }
                 _ => {
-                    if picker.query.handle(k) {
+                    if picker.active_input_mut().handle(k) {
                         picker.query_changed();
                     }
                 }

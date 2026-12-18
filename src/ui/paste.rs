@@ -100,7 +100,7 @@ fn target(app: &App) -> Option<Target> {
     }
     let kind = match app.mode {
         Mode::Command => TargetKind::Command,
-        Mode::Search if app.inbox().search_picker.is_some() => TargetKind::Search,
+        Mode::Search => TargetKind::Search(app.inbox().search_picker.as_ref()?.filtering()),
         Mode::Normal => {
             let c = app.active_compose()?;
             if c.confirm_close.is_some() || c.from_picker.is_some() {
@@ -130,7 +130,7 @@ struct Target {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetKind {
     Command,
-    Search,
+    Search(bool),
     Body(BodyMode),
     Header(ComposeField, HeaderMode),
     Attachment,
@@ -149,10 +149,10 @@ pub fn insert(app: &mut App, cfg: &Config, text: &str, placement: Placement) {
     let Some(target) = target(app) else { return };
     match target.kind {
         TargetKind::Command => insert_single(&mut app.cmdline, text, placement, false),
-        TargetKind::Search => {
+        TargetKind::Search(_) => {
             let inbox = app.inbox_mut();
             let picker = inbox.search_picker.as_mut().expect("checked target");
-            insert_single(&mut picker.query, text, placement, false);
+            insert_single(picker.active_input_mut(), text, placement, false);
             picker.query_changed();
         }
         TargetKind::Body(_) => {
@@ -247,6 +247,7 @@ pub fn clear_prefixes(app: &mut App) {
     app.cmdline.paste_prefix = Prefix::None;
     if let Some(picker) = app.inbox_mut().search_picker.as_mut() {
         picker.query.paste_prefix = Prefix::None;
+        picker.filter_query.paste_prefix = Prefix::None;
     }
     for screen in &mut app.screens {
         if let Screen::Compose(c) = screen {

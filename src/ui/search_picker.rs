@@ -29,6 +29,8 @@ type PreviewResult = (MsgRef, Result<(ParsedBody, MessageRow), String>);
 pub struct SearchPicker {
     kind: SearchKind,
     pub query: TextInput,
+    pub filter_query: TextInput,
+    filtering: bool,
     pub selected: usize,
     offset: usize,
     results: Vec<MessageRow>,
@@ -36,6 +38,7 @@ pub struct SearchPicker {
     state: Option<SearchState>,
     match_rx: Option<Receiver<MatchResult>>,
     match_error: Option<String>,
+    filter_error: Option<String>,
     accept_pending: bool,
     preview_target: Option<MsgRef>,
     preview_rx: Option<Receiver<PreviewResult>>,
@@ -91,6 +94,8 @@ impl SearchPicker {
         Self {
             kind,
             query: TextInput::new(),
+            filter_query: TextInput::new(),
+            filtering: false,
             selected: 0,
             offset: 0,
             results: Vec::new(),
@@ -98,6 +103,7 @@ impl SearchPicker {
             state: None,
             match_rx: Some(match_rx),
             match_error: None,
+            filter_error: None,
             accept_pending: false,
             preview_target: None,
             preview_rx: None,
@@ -112,6 +118,29 @@ impl SearchPicker {
         }
     }
 
+    pub fn filtering(&self) -> bool {
+        self.filtering
+    }
+
+    pub fn toggle_filter_mode(&mut self) {
+        self.query.paste_prefix = Default::default();
+        self.filter_query.paste_prefix = Default::default();
+        self.filtering = !self.filtering;
+    }
+
+    pub fn active_input_mut(&mut self) -> &mut TextInput {
+        if self.filtering {
+            &mut self.filter_query
+        } else {
+            &mut self.query
+        }
+    }
+
+    fn current_match(&self, state: &SearchState) -> bool {
+        state.query.as_str() == self.query.as_str()
+            && state.filter_query.as_str() == self.filter_query.as_str()
+    }
+
     pub fn query_changed(&mut self) {
         self.accept_pending = false;
         self.refresh();
@@ -124,12 +153,13 @@ impl SearchPicker {
             || self
                 .state
                 .as_ref()
-                .is_none_or(|s| s.query.as_str() == self.query.as_str())
+                .is_none_or(|state| self.current_match(state))
         {
             return;
         }
         let mut state = self.state.take().expect("checked state");
         state.query = self.query.clone();
+        state.filter_query = self.filter_query.clone();
         self.match_rx = Some(spawn_match(self.wake.clone(), move || {
             state.refresh();
             Ok(state)
@@ -147,16 +177,22 @@ impl SearchPicker {
                 self.match_rx = None;
                 match result {
                     Ok(state) => {
-                        if state.query.as_str() == self.query.as_str() {
-                            self.has_published_results = true;
-                            self.results = state
-                                .results
-                                .iter()
-                                .filter_map(|(i, _)| state.haystack.get(*i))
-                                .cloned()
-                                .collect();
-                            self.selected = 0;
-                            self.offset = 0;
+                        if self.current_match(&state) {
+                            self.filter_error = state.filter_error.clone();
+                            // Partial filter tokens are common while typing.
+                            // Keep the last valid result pane instead of
+                            // clearing it and changing the count on each letter.
+                            if self.filter_error.is_none() {
+                                self.has_published_results = true;
+                                self.results = state
+                                    .results
+                                    .iter()
+                                    .filter_map(|(i, _)| state.haystack.get(*i))
+                                    .cloned()
+                                    .collect();
+                                self.selected = 0;
+                                self.offset = 0;
+                            }
                         }
                         self.state = Some(state);
                         self.refresh();
@@ -170,7 +206,7 @@ impl SearchPicker {
         }
         if self.accept_pending && self.match_rx.is_none() {
             self.accept_pending = false;
-            if !self.results.is_empty() {
+            if !self.results.is_empty() && self.filter_error.is_none() {
                 return true;
             }
         }
@@ -204,7 +240,7 @@ impl SearchPicker {
             self.accept_pending = true;
             return None;
         }
-        if self.results.is_empty() {
+        if self.results.is_empty() || self.filter_error.is_some() {
             return None;
         }
         let mut state = self.state.take()?;
@@ -217,6 +253,7 @@ impl SearchPicker {
             state.patch_msg(&MsgRef::of(row), &row.path, &row.flags);
         }
         state.query = self.query.clone();
+        state.filter_query = self.filter_query.clone();
         Some((state, self.selected.min(self.results.len() - 1)))
     }
 
@@ -384,33 +421,78 @@ pub fn draw(f: &mut Frame, area: Rect, picker: &mut SearchPicker) {
         .title(title);
     let inner = block.inner(popup);
     f.render_widget(block, popup);
+    let show_both = inner.height >= 8;
     let parts = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(u16::from(show_both)),
         Constraint::Min(0),
         Constraint::Length(u16::from(inner.height >= 8)),
     ])
     .split(inner);
-    draw_query(f, parts[0], &picker.query);
-    let (results, preview) = content_areas(parts[1]);
+    if show_both || !picker.filtering {
+        draw_input(
+            f,
+            parts[0],
+            "Query",
+            "subject or sender",
+            &picker.query,
+            !picker.filtering,
+        );
+    }
+    if show_both || picker.filtering {
+        let area = if show_both { parts[1] } else { parts[0] };
+        draw_input(
+            f,
+            area,
+            "Filters",
+            "e.g. is:waiting is:sent",
+            &picker.filter_query,
+            picker.filtering,
+        );
+    }
+    let (results, preview) = content_areas(parts[2]);
     draw_results(f, results, picker);
     draw_preview(f, preview, picker);
-    let help = if inner.width >= 58 {
-        " ↑↓ Select  ·  Enter Open  ·  Esc Close  ·  PgUp/PgDn Preview "
+    let (help, style) = if let Some(error) = &picker.filter_error {
+        (
+            format!(" {error}  ·  Ctrl-G Switch field "),
+            Style::default().fg(Color::Yellow),
+        )
     } else {
-        " ↑↓ Select  ·  Enter Open  ·  Esc Close "
+        let help = if inner.width >= 78 {
+            " Ctrl-G Switch field  ·  ↑↓ Select  ·  Enter Open  ·  Esc Close  ·  PgUp/PgDn Preview "
+        } else {
+            " Ctrl-G Switch field  ·  Enter Open  ·  Esc Close "
+        };
+        (help.into(), Style::default().fg(Color::DarkGray))
     };
-    f.render_widget(
-        Paragraph::new(help).style(Style::default().fg(Color::DarkGray)),
-        parts[2],
-    );
+    f.render_widget(Paragraph::new(help).style(style), parts[3]);
 }
 
-fn draw_query(f: &mut Frame, area: Rect, query: &TextInput) {
-    if area.width < 3 || area.height == 0 {
+fn draw_input(
+    f: &mut Frame,
+    area: Rect,
+    label: &str,
+    placeholder: &str,
+    input: &TextInput,
+    active: bool,
+) {
+    if area.height == 0 {
         return;
     }
-    let (before, after) = query.as_str().split_at(query.cursor());
-    let available = area.width.saturating_sub(3) as usize;
+    let prefix = format!("{} {:<7} ", if active { "❯" } else { " " }, label);
+    let prefix_width = disp_w(&prefix);
+    let prefix_style = Style::default().fg(if active {
+        Color::Yellow
+    } else {
+        Color::DarkGray
+    });
+    if (area.width as usize) <= prefix_width {
+        f.render_widget(Paragraph::new(Line::styled(prefix, prefix_style)), area);
+        return;
+    }
+    let (before, after) = input.as_str().split_at(input.cursor());
+    let available = (area.width as usize).saturating_sub(prefix_width + 1);
     let mut start = before.len();
     let mut used = 0;
     for (i, c) in before.char_indices().rev() {
@@ -421,15 +503,20 @@ fn draw_query(f: &mut Frame, area: Rect, query: &TextInput) {
         used += width;
         start = i;
     }
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("❯ ", Style::default().fg(Color::Yellow)),
-            Span::raw(before[start..].to_string()),
-            Span::raw(after.to_string()),
-        ])),
-        area,
-    );
-    f.set_cursor_position((area.x + 2 + used as u16, area.y));
+    let mut spans = vec![Span::styled(prefix, prefix_style)];
+    if input.is_empty() {
+        spans.push(Span::styled(
+            placeholder.to_string(),
+            Style::default().fg(Color::DarkGray),
+        ));
+    } else {
+        spans.push(Span::raw(before[start..].to_string()));
+        spans.push(Span::raw(after.to_string()));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    if active {
+        f.set_cursor_position((area.x + (prefix_width + used) as u16, area.y));
+    }
 }
 
 fn draw_results(f: &mut Frame, area: Rect, picker: &mut SearchPicker) {
@@ -455,6 +542,8 @@ fn draw_results(f: &mut Frame, area: Rect, picker: &mut SearchPicker) {
             .as_deref()
             .unwrap_or(if picker.has_published_results {
                 "No matches"
+            } else if picker.filter_error.is_some() {
+                "Enter a valid filter"
             } else {
                 "Searching…"
             });
@@ -741,6 +830,92 @@ mod tests {
         assert_eq!(render(&mut app, &mut terminal), matching);
         wait_until(&mut app, settled);
         assert_eq!(render(&mut app, &mut terminal), empty);
+    }
+
+    #[test]
+    fn ctrl_g_switches_fields_and_accepts_the_combination() {
+        let (_dir, mut app, cfg) = fixture();
+        press(&mut app, &cfg, KeyCode::Char('/'));
+        let control = |app: &mut App, c| {
+            keys::handle(
+                app,
+                &cfg,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+            )
+        };
+        let paste = |app: &mut App, text| {
+            crate::ui::paste::insert(app, &cfg, text, crate::ui::paste::Placement::Cursor)
+        };
+        let settled = |app: &App| {
+            app.inbox()
+                .search_picker
+                .as_ref()
+                .is_some_and(|p| p.match_rx.is_none())
+        };
+        paste(&mut app, "a");
+        wait_until(&mut app, settled);
+        let prior_count = app.inbox().search_picker.as_ref().unwrap().results.len();
+        assert!(prior_count > 1);
+
+        control(&mut app, 'g');
+        paste(&mut app, "is:unr");
+        wait_until(&mut app, settled);
+        let picker = app.inbox().search_picker.as_ref().unwrap();
+        assert!(picker.filtering());
+        assert_eq!(picker.query.as_str(), "a");
+        assert_eq!(
+            picker.results.len(),
+            prior_count,
+            "incomplete filter should not clear results"
+        );
+        assert!(picker.filter_error.is_some());
+        press(&mut app, &cfg, KeyCode::Enter);
+        assert_eq!(app.mode, Mode::Search);
+
+        control(&mut app, 'u');
+        paste(&mut app, "unread subject:report");
+        wait_until(&mut app, settled);
+        let picker = app.inbox().search_picker.as_ref().unwrap();
+        assert_eq!(picker.results.len(), 1);
+        assert_eq!(picker.results[0].msgid, "1@example.test");
+        assert!(picker.filter_error.is_none());
+
+        // Both inputs remain visible, and editing one does not overwrite the other.
+        let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+        terminal
+            .draw(|f| crate::ui::app::draw(f, &mut app))
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains("Query"));
+        assert!(text.contains("Filters"));
+        assert!(text.contains("unread subject:report"));
+        control(&mut app, 'g');
+        control(&mut app, 'u');
+        paste(&mut app, "beta");
+        assert_eq!(
+            app.inbox()
+                .search_picker
+                .as_ref()
+                .unwrap()
+                .filter_query
+                .as_str(),
+            "unread subject:report"
+        );
+        press(&mut app, &cfg, KeyCode::Enter);
+        wait_until(&mut app, |app| app.mode == Mode::Normal);
+        let state = app.inbox().search.as_ref().unwrap();
+        assert_eq!(state.query.as_str(), "beta");
+        assert_eq!(state.filter_query.as_str(), "unread subject:report");
+        assert_eq!(
+            app.inbox().selected_msgid().as_deref(),
+            Some("1@example.test")
+        );
     }
 
     #[test]

@@ -89,10 +89,16 @@ fn search_chip(app: &App) -> Line<'static> {
     // Budget: " {prefix}{query} ({n}) ", where the query is truncated to
     // whatever fits in SEARCH_CHIP_WIDTH after the fixed parts.
     let q = s.query.as_str();
+    let filters = s.filter_query.as_str();
+    let combined = match (q.is_empty(), filters.is_empty()) {
+        (_, true) => q.to_string(),
+        (true, false) => filters.to_string(),
+        (false, false) => format!("{q} | {filters}"),
+    };
     let count = format!(" ({})", s.results.len());
     let fixed = 1 + disp_w(prefix) + disp_w(&count) + 1; // leading + trailing space
     let q_budget = SEARCH_CHIP_WIDTH.saturating_sub(fixed);
-    let q_t = truncate_to(q, q_budget);
+    let q_t = truncate_to(&combined, q_budget);
     Line::from(vec![
         Span::raw(" "),
         Span::styled(

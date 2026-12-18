@@ -21,6 +21,8 @@ const MAX_RESULTS: usize = 200;
 pub struct SearchState {
     pub kind: SearchKind,
     pub query: TextInput,
+    pub filter_query: TextInput,
+    pub filter_error: Option<String>,
     /// Owned message rows the matcher scores against. Captured once at
     /// mode entry from `Index::list_scope` so keystrokes don't re-query.
     pub haystack: Vec<MessageRow>,
@@ -81,6 +83,66 @@ fn pattern(text: &str) -> Pattern {
     Pattern::parse(text, CaseMatching::Smart, Normalization::Smart)
 }
 
+impl Filter {
+    fn parse(word: &str, bare_status: bool) -> Option<Self> {
+        match word {
+            "is:waiting" => Some(Self::Waiting),
+            "is:unread" => Some(Self::Unread),
+            "is:flagged" => Some(Self::Flagged),
+            "is:sent" => Some(Self::Sent),
+            "waiting" if bare_status => Some(Self::Waiting),
+            "unread" if bare_status => Some(Self::Unread),
+            "flagged" if bare_status => Some(Self::Flagged),
+            "sent" if bare_status => Some(Self::Sent),
+            _ => {
+                let (field, raw) = word.split_once(':')?;
+                let value = if raw.starts_with('"') {
+                    raw.strip_prefix('"')?.strip_suffix('"')?
+                } else {
+                    raw
+                };
+                if value.is_empty() {
+                    return None;
+                }
+                match field {
+                    "from" => Some(Self::From(pattern(value))),
+                    "subject" => Some(Self::Subject(pattern(value))),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+/// Keep quoted field values and escaped spaces together. The original
+/// spelling of ordinary fuzzy terms is preserved for nucleo's parser.
+fn query_terms(input: &str) -> Vec<&str> {
+    let mut terms = Vec::new();
+    let mut start = None;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, c) in input.char_indices() {
+        if c.is_whitespace() && !quoted && !escaped {
+            if let Some(from) = start.take() {
+                terms.push(&input[from..i]);
+            }
+            continue;
+        }
+        start.get_or_insert(i);
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            quoted = !quoted;
+        }
+    }
+    if let Some(from) = start {
+        terms.push(&input[from..]);
+    }
+    terms
+}
+
 impl SearchState {
     pub fn new(
         kind: SearchKind,
@@ -117,6 +179,8 @@ impl SearchState {
         let mut state = Self {
             kind,
             query: TextInput::new(),
+            filter_query: TextInput::new(),
+            filter_error: None,
             haystack,
             waiting,
             sent,
@@ -150,7 +214,9 @@ impl SearchState {
     /// (global) or in haystack order (local; date-DESC from list_scope).
     pub fn refresh(&mut self) {
         let q = self.query.as_str();
-        if q.is_empty() {
+        let filter_query = self.filter_query.as_str();
+        self.filter_error = None;
+        if q.is_empty() && filter_query.is_empty() {
             self.results = (0..self.haystack.len()).map(|i| (i, 0u32)).collect();
             if matches!(self.kind, SearchKind::Global { .. }) {
                 let prio = &self.folder_priority;
@@ -162,20 +228,20 @@ impl SearchState {
         let mut matcher = Matcher::new(NConfig::DEFAULT);
         let mut filters = Vec::new();
         let mut words = Vec::new();
-        for word in q.split_whitespace() {
-            match word {
-                "is:waiting" => filters.push(Filter::Waiting),
-                "is:unread" => filters.push(Filter::Unread),
-                "is:flagged" => filters.push(Filter::Flagged),
-                "is:sent" => filters.push(Filter::Sent),
-                value if value.starts_with("from:") && value.len() > 5 => {
-                    filters.push(Filter::From(pattern(&value[5..])));
-                }
-                value if value.starts_with("subject:") && value.len() > 8 => {
-                    filters.push(Filter::Subject(pattern(&value[8..])));
-                }
-                _ => words.push(word),
+        for word in query_terms(q) {
+            if let Some(filter) = Filter::parse(word, false) {
+                filters.push(filter);
+            } else {
+                words.push(word);
             }
+        }
+        for word in query_terms(filter_query) {
+            let Some(filter) = Filter::parse(word, true) else {
+                self.filter_error = Some(format!("Unknown or incomplete filter: {word}"));
+                self.results.clear();
+                return;
+            };
+            filters.push(filter);
         }
         let free = pattern(&words.join(" "));
         let mut scratch = Vec::new();
@@ -297,6 +363,7 @@ mod tests {
         for (query, expected) in [
             ("is:waiting", vec!["received", "sent"]),
             ("from:morgan is:waiting", vec!["received"]),
+            ("from:\"Morgan Cho\" is:waiting", vec!["received"]),
             ("from:morgan is:flagged is:unread report", vec!["received"]),
             ("subject:status is:sent", vec!["sent"]),
             ("is:waiting is:sent is:flagged", vec![]),
@@ -312,6 +379,42 @@ mod tests {
                 "query {query}"
             );
         }
+    }
+
+    #[test]
+    fn separate_filter_field_combines_with_fuzzy_query_and_validates_tokens() {
+        let mut a = row(
+            "a",
+            "Annual status report",
+            "Morgan Cho <morgan@x>",
+            "INBOX",
+        );
+        a.flags = "F".into();
+        let b = row("b", "Annual status report", "Alice <alice@x>", "INBOX");
+        let c = row("c", "Meeting notes", "Morgan Cho <morgan@x>", "INBOX");
+        let mut state = SearchState::new(
+            SearchKind::Local {
+                account: None,
+                folder: "INBOX".into(),
+            },
+            vec![a, b, c],
+            None,
+            HashSet::new(),
+            HashSet::new(),
+        );
+        state.query = TextInput::from_string("annual report");
+        state.filter_query = TextInput::from_string("unread flagged from:\"Morgan Cho\"");
+        state.refresh();
+        assert_eq!(state.results.len(), 1);
+        assert_eq!(state.selected_row(0).unwrap().msgid, "a");
+        state.filter_query = TextInput::from_string("is:unread unknown");
+        state.refresh();
+        assert!(state.results.is_empty());
+        assert!(state.filter_error.as_deref().unwrap().contains("unknown"));
+        state.filter_query = TextInput::from_string("subject:report");
+        state.refresh();
+        assert!(state.filter_error.is_none());
+        assert_eq!(state.results.len(), 2);
     }
 
     #[test]

@@ -218,6 +218,7 @@ narrow the results.
 The highlighted message has a live preview, with results to the left on wide
 terminals and above the preview on smaller terminals.
 
+- Press Ctrl-G to switch between the fuzzy query and a separate Filters field.
 - Use Up/Down or Ctrl-N/Ctrl-P to select a result.
 - Use Page Up/Page Down to scroll the preview without changing the selection.
 - Press Enter to open the result and continue working with the matched messages.
@@ -227,6 +228,12 @@ You can also select results and scroll the preview with the mouse. Previewing a
 message leaves its read status unchanged.
 
 Search filters can be combined with fuzzy text and with each other.
+Use Ctrl-G to put filters in their own field, while the Query field handles
+sender and subject text. For example, put `report` in Query and
+`is:waiting is:sent` in Filters. Press Ctrl-G again to edit the query.
+Filters can also be typed directly into Query. In the Filters field, the
+status names `waiting`, `sent`, `unread`, and `flagged` are shorthand for
+their `is:` forms.
 
 | Filter | Matches |
 |---|---|
