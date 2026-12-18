@@ -181,10 +181,40 @@ fuzzy-filter the current directory. The same drop-down appears while typing
 Directory reads and fuzzy matching run in the background. Files are read when
 you send the message, so you can still edit an attachment after adding it.
 
+## Conversations and follow-ups
+
+Inbox and other ordinary folders show complete conversations, including related
+messages in Sent, Archive, and other configured folders. Messages in Sent are
+marked with `↗` in the list. Drafts, Spam, and Trash remain separate.
+If a message has copies in multiple folders on the same account, the
+conversation shows one copy, preferring the current physical folder. Waiting
+prefers the Sent copy of an outgoing message.
+
+Two virtual views are available in the sidebar for each account and the unified
+scope:
+
+- **Waiting** (`:waiting`) shows conversations whose latest unanswered message
+  is in Sent. A later incoming reply removes the conversation from Waiting,
+  even if the reply is archived. This includes sent-only conversations.
+- **Active** (`:active`) combines conversations from Inbox and Waiting.
+  `:inbox` returns to Inbox.
+
+The virtual views count conversations, and their unread counts indicate
+conversations with unread messages. They do not create maildir folders.
+To open Active by default, add this to your configuration:
+
+```toml
+[ui]
+startup_view = "active"
+```
+
+The default is `"inbox"`. You can also use `"waiting"`.
+
 ## Search
 
 Press `/` to open the message picker across the configured search folders, or
-`g/` to search the current folder. Type a sender or subject to narrow the results.
+`g/` to search the current conversation view. Type a sender or subject to
+narrow the results.
 The highlighted message has a live preview, with results to the left on wide
 terminals and above the preview on smaller terminals.
 
@@ -195,6 +225,21 @@ terminals and above the preview on smaller terminals.
 
 You can also select results and scroll the preview with the mouse. Previewing a
 message leaves its read status unchanged.
+
+Search filters can be combined with fuzzy text and with each other.
+
+| Filter | Matches |
+|---|---|
+| `is:waiting` | Messages in Waiting conversations |
+| `is:sent` | Messages with a Sent copy |
+| `is:unread` | Unread messages |
+| `is:flagged` | Flagged messages |
+| `from:morgan` | Senders matching Morgan |
+| `subject:report` | Subjects matching report |
+
+For example, `from:morgan is:waiting` finds messages from Morgan in conversations
+where you are waiting for a reply. `is:sent is:waiting report` finds your
+outgoing messages in waiting conversations about a report.
 
 ## Thread folding
 
@@ -208,8 +253,8 @@ In the message list, use these Vim-style keys:
 
 A collapsed thread shows its root, message count, and unread count. Navigation
 and visual selections use visible rows. `D` still trashes the entire thread,
-including hidden replies. Other message actions operate on the selected visible
-message or range. Folding is remembered during the session, and search results
+including hidden replies from other folders. Other message actions operate
+on the selected visible message or range, using each message's actual folder. Folding is remembered during the session, and search results
 remain flat.
 
 ## Message source

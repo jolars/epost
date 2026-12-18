@@ -7,7 +7,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui_image::picker::Picker;
 
-use crate::config::{Account, Config};
+use crate::config::{Account, Config, StartupView};
 use crate::mail::addressbook::{self, AddressBook, AddressBookResult};
 use crate::mail::addressbook_external::{self, ExtResult};
 use crate::mail::compose::{SendOutcome, SendReport, SendResult};
@@ -18,7 +18,10 @@ use crate::store::AccountSpec;
 use crate::store::index::{FolderStat, Index, MessageRow};
 use crate::store::scan::{self, AccountFolderStats, ScanResult};
 use crate::store::sync::SyncResult;
-use crate::store::thread::{ThreadedRow, build_threads};
+use crate::store::thread::ThreadedRow;
+#[cfg(test)]
+use crate::store::thread::build_threads;
+use crate::store::views;
 use crate::store::watch::{self, SelfWrites, Watcher, WatcherConfig, WatcherEvent};
 use crate::ui::address_complete::{self, AddressCompleteState};
 use crate::ui::clipboard::ClipboardResult;
@@ -561,6 +564,7 @@ pub struct InboxScreen {
     /// channel so a long catch-up doesn't block (or get blocked by)
     /// the watcher's per-folder rescans. `None` once consumed.
     catchup_rx: Option<Receiver<ScanResult>>,
+    catchup_kick_epoch: u64,
     /// Event channel clone, handed to the folder-switch worker so it can
     /// `Wake` the main loop when its result lands. `None` in tests where
     /// no channel is plumbed in (the result is then drained by the next
@@ -578,6 +582,7 @@ pub struct InboxScreen {
     /// loads finish (Alt-j Alt-j Alt-j). Belt-and-suspenders alongside
     /// the receiver-replacement above.
     switch_generation: u64,
+    switch_kick_epoch: u64,
     /// `(account, folder)` pairs whose maildir contents have been
     /// walked at least once this session. Drives the lazy-on-switch
     /// path: scope-switching to a pair not in this set kicks an
@@ -599,6 +604,10 @@ pub struct InboxScreen {
     /// `poll_watch` after the in-flight rescan completes fires one
     /// combined rescan over the union.
     pending_dirty: HashSet<(String, String)>,
+    /// A local index mutation can change conversation membership without a disk walk.
+    pending_view_refresh: bool,
+    /// Coalesce virtual unread-count updates while navigating messages.
+    view_refresh_after: Option<Instant>,
     /// Receiver for the per-folder rescan worker kicked from
     /// `poll_watch`. Separate from `scan_rx` so the startup full scan
     /// and watcher-driven rescans don't fight over the same channel.
@@ -607,6 +616,7 @@ pub struct InboxScreen {
     /// `apply_rescan` knows whether the current list view was
     /// re-walked and needs its rows replaced.
     rescan_in_flight: HashSet<(String, String)>,
+    rescan_view_refresh: bool,
     /// Bumped on every optimistic in-memory mutation a racing rescan
     /// could clobber — a row dropped by a cross-folder move
     /// (`drop_row_after_move`) or a flag patched in place
@@ -766,6 +776,23 @@ impl App {
                     let mut pending = self.pending_sends.swap_remove(i);
                     self.refresh_drafts(cfg, &pending.compose.account);
                     let result = report.result;
+                    if matches!(result, Ok(SendOutcome::Sent))
+                        && let Some(account) = cfg.accounts.get(&pending.compose.account)
+                        && let Some(folder) = &account.sent
+                    {
+                        let inbox = self.inbox_mut();
+                        if let Some(watcher) = &inbox.watcher {
+                            watcher.register_folder(
+                                &pending.compose.account,
+                                "Sent",
+                                &account.layout.folder_path(&account.maildir, folder),
+                                account.layout,
+                            );
+                        }
+                        inbox
+                            .pending_dirty
+                            .insert((pending.compose.account.clone(), "Sent".into()));
+                    }
                     // The mail went out for both `Sent` and `SentNoCopy`
                     // (the latter only failed the Sent-folder copy), so a
                     // reply marks its original Replied in both cases — but
@@ -1861,6 +1888,12 @@ impl InboxScreen {
         let reader_visible = cfg.ui.reader;
         let focus = initial_focus(sidebar_visible, list_visible, reader_visible);
 
+        let current_folder = match cfg.ui.startup_view {
+            StartupView::Inbox => "INBOX",
+            StartupView::Waiting => views::WAITING,
+            StartupView::Active => views::ACTIVE,
+        }
+        .to_string();
         let accounts: Vec<AccountSpec> = account_specs(cfg);
         let scan_rx = if accounts.is_empty() {
             None
@@ -1868,7 +1901,7 @@ impl InboxScreen {
             Some(scan::start_inbox_worker(
                 accounts.clone(),
                 cache_path.to_path_buf(),
-                (None, "INBOX".to_string()),
+                (None, current_folder.clone()),
             ))
         };
         let scan = if scan_rx.is_some() {
@@ -1950,18 +1983,23 @@ impl InboxScreen {
             body_changed_this_tick: false,
             folder_stats: Vec::new(),
             current_account: None,
-            current_folder: "INBOX".to_string(),
+            current_folder,
             scan_rx,
             catchup_rx: None,
+            catchup_kick_epoch: 0,
             event_tx: switch_event_tx,
             switch_rx: None,
             switch_generation: 0,
+            switch_kick_epoch: 0,
             scanned_folders: HashSet::new(),
             watcher,
             watch_rx,
             pending_dirty: HashSet::new(),
+            pending_view_refresh: false,
+            view_refresh_after: None,
             rescan_rx: None,
             rescan_in_flight: HashSet::new(),
+            rescan_view_refresh: false,
             optimistic_epoch: 0,
             rescan_kick_epoch: 0,
             watcher_warning,
@@ -2491,6 +2529,10 @@ impl InboxScreen {
         let Some(row) = self.find_row(target) else {
             return false;
         };
+        if row.folder == target_folder {
+            *status_error = Some(format!("already in {target_folder}"));
+            return false;
+        }
         let account_name = row.account.clone();
         let path = row.path.clone();
         let row_flags = row.flags.clone();
@@ -2561,11 +2603,9 @@ impl InboxScreen {
         }
     }
 
-    /// Inbox bookkeeping after a successful cross-folder rename: remove
-    /// the row from the in-memory view (the unified list is INBOX-only
-    /// and the moved row no longer belongs there), clamp `selected`, then
-    /// mirror the new folder/path into the index. Mirroring failures are
-    /// surfaced but don't roll back — the next rescan reconciles.
+    /// Optimistically remove the old physical row after a successful move,
+    /// then mirror the new folder/path and refresh conversation membership
+    /// from the index. Mirroring failures surface for the next reconciliation.
     fn drop_row_after_move(
         &mut self,
         source: &MsgRef,
@@ -2618,6 +2658,7 @@ impl InboxScreen {
         if let Err(e) = move_in_index(cache_path, source, &snapshot) {
             *status_error = Some(format!("index mirror failed: {e:#}"));
         }
+        self.request_view_refresh();
     }
 
     fn remove_scan_row(&mut self, target: &MsgRef) {
@@ -2662,6 +2703,7 @@ impl InboxScreen {
         cache_path: &Path,
         status_error: &mut Option<String>,
     ) {
+        self.optimistic_epoch = self.optimistic_epoch.wrapping_add(1);
         let target = MsgRef::of(current);
         let was_unread = !current.flags.contains('S');
         let now_unread = !new_flags.contains('S');
@@ -2671,6 +2713,9 @@ impl InboxScreen {
             _ => 0,
         };
         if unread_delta != 0 {
+            if views::is_conversation_folder(&current.folder) {
+                self.defer_unread_count_refresh();
+            }
             adjust_unread(
                 &mut self.folder_stats,
                 &current.account,
@@ -2713,6 +2758,8 @@ impl InboxScreen {
     ) {
         // `current` is where the message sits *now* (the forward move's
         // destination); we're moving it back to `src_folder`.
+        self.optimistic_epoch = self.optimistic_epoch.wrapping_add(1);
+        self.request_view_refresh();
         let from = MsgRef::of(current);
         let was_unread = !current.flags.contains('S');
         let mut snap = current.clone();
@@ -2807,6 +2854,9 @@ impl InboxScreen {
             }
         }
         if unread_delta != 0 {
+            if views::is_conversation_folder(&pre.folder) {
+                self.defer_unread_count_refresh();
+            }
             adjust_unread(
                 &mut self.folder_stats,
                 &pre.account,
@@ -3126,6 +3176,7 @@ impl InboxScreen {
         // send fails and its result never arrives anyway — the generation
         // is the explicit guard documenting the latest-wins contract.
         self.switch_generation = self.switch_generation.wrapping_add(1);
+        self.switch_kick_epoch = self.optimistic_epoch;
         self.switch_rx = Some(scan::start_switch_worker(
             account,
             folder.to_string(),
@@ -3150,6 +3201,10 @@ impl InboxScreen {
                 self.switch_rx = None;
                 if outcome.generation != self.switch_generation {
                     // Superseded by a newer switch; ignore its rows.
+                    return;
+                }
+                if self.switch_kick_epoch != self.optimistic_epoch {
+                    self.request_view_refresh();
                     return;
                 }
                 match outcome.result {
@@ -3187,18 +3242,21 @@ impl InboxScreen {
     /// after the eager INBOX scan that always contains every
     /// configured account, even those with empty folders.
     fn queue_lazy_scan(&mut self, account: Option<&str>, folder: &str) {
-        let candidates: Vec<String> = match account {
-            Some(a) => vec![a.to_string()],
-            None => self
-                .folder_stats
-                .iter()
-                .filter_map(|g| g.scope.clone())
-                .collect(),
-        };
-        for acc in candidates {
-            let key = (acc, folder.to_string());
-            if !self.scanned_folders.contains(&key) {
-                self.pending_dirty.insert(key);
+        for group in &self.folder_stats {
+            let Some(name) = group.scope.as_deref() else {
+                continue;
+            };
+            if account.is_some_and(|scope| scope != name) {
+                continue;
+            }
+            for stat in &group.folders {
+                if views::is_virtual(&stat.folder) || !views::affected_by(folder, &stat.folder) {
+                    continue;
+                }
+                let key = (name.to_string(), stat.folder.clone());
+                if !self.scanned_folders.contains(&key) {
+                    self.pending_dirty.insert(key);
+                }
             }
         }
     }
@@ -3215,16 +3273,21 @@ impl InboxScreen {
         if let Some(rx) = self.scan_rx.as_ref() {
             match rx.try_recv() {
                 Ok(Ok(data)) => {
-                    self.scan = ScanState::Ready(data.threads);
-                    self.refresh_visible_rows();
                     self.folder_stats = data.groups;
-                    self.selected = 0;
+                    if data.scope.0 == self.current_account && data.scope.1 == self.current_folder {
+                        self.scan = ScanState::Ready(data.threads);
+                        self.refresh_visible_rows();
+                        self.selected = 0;
+                    } else {
+                        self.request_view_refresh();
+                    }
                     self.scan_rx = None;
                     for name in cfg.accounts.keys() {
                         self.scanned_folders
                             .insert((name.clone(), "INBOX".to_string()));
                     }
                     if self.catchup_rx.is_none() && !cfg.accounts.is_empty() {
+                        self.catchup_kick_epoch = self.optimistic_epoch;
                         self.catchup_rx = Some(scan::start_catchup_worker(
                             account_specs(cfg),
                             cache_path.to_path_buf(),
@@ -3246,16 +3309,19 @@ impl InboxScreen {
             }
         }
 
-        // 2. Drain the background catch-up. Folder stats are always
-        //    replaced; the threaded list is re-queried from the index
-        //    iff the current scope's folder was covered (the worker's
-        //    `data.threads` is for the scope it captured at spawn, which
-        //    can be stale if the user navigated since).
+        // 2. Drain the background catch-up. Apply its projection when the
+        //    scope and mutation epoch still match; otherwise schedule an
+        //    index-only refresh for the current view.
         if let Some(rx) = self.catchup_rx.as_ref() {
             match rx.try_recv() {
                 Ok(Ok(data)) => {
                     let covered = scan::enumerate_folders(&account_specs(cfg));
-                    self.apply_catchup(data, &covered, cache_path, status_error);
+                    if self.catchup_kick_epoch == self.optimistic_epoch {
+                        self.apply_rescan(data, &covered, true);
+                    } else {
+                        self.scanned_folders.extend(covered);
+                        self.request_view_refresh();
+                    }
                     self.catchup_rx = None;
                 }
                 Ok(Err(msg)) => {
@@ -3270,48 +3336,18 @@ impl InboxScreen {
         }
     }
 
-    /// Install the catch-up worker's payload. `folder_stats` is always
-    /// replaced (counts and folder list both shift). The threaded list
-    /// for the current scope is re-read from the index when the catch-up
-    /// covered the folder — `data.threads` is for the scope captured at
-    /// worker spawn time, which may be stale if the user navigated
-    /// during the walk. `covered` is the full set the catch-up touched
-    /// (so the "[all]" view-touched check is honest about which
-    /// accounts' folders ran).
-    fn apply_catchup(
-        &mut self,
-        data: scan::ScanData,
-        covered: &HashSet<(String, String)>,
-        cache_path: &Path,
-        status_error: &mut Option<String>,
-    ) {
-        self.folder_stats = data.groups;
-        self.scanned_folders.extend(covered.iter().cloned());
-        let view_touched = covered.iter().any(|(account, folder)| {
-            folder == &self.current_folder
-                && match &self.current_account {
-                    None => true,
-                    Some(scope) => scope == account,
-                }
-        });
-        if !view_touched {
-            return;
+    fn request_view_refresh(&mut self) {
+        self.pending_view_refresh = true;
+        self.view_refresh_after = None;
+    }
+
+    fn defer_unread_count_refresh(&mut self) {
+        // A move already requested an immediate rebuild. Do not postpone it
+        // when the next selected message is automatically marked seen.
+        if !self.pending_view_refresh || self.view_refresh_after.is_some() {
+            self.view_refresh_after = Some(Instant::now() + Duration::from_millis(250));
         }
-        let idx = match Index::open(cache_path) {
-            Ok(i) => i,
-            Err(e) => {
-                *status_error = Some(format!("catchup apply: open index: {e:#}"));
-                return;
-            }
-        };
-        let rows = match idx.list_folder(self.current_account.as_deref(), &self.current_folder) {
-            Ok(r) => r,
-            Err(e) => {
-                *status_error = Some(format!("catchup apply: list: {e:#}"));
-                return;
-            }
-        };
-        self.replace_threaded_rows(build_threads(rows));
+        self.pending_view_refresh = true;
     }
 
     pub fn poll_watch(
@@ -3342,6 +3378,7 @@ impl InboxScreen {
             match rx.try_recv() {
                 Ok(Ok(data)) => {
                     let covered = std::mem::take(&mut self.rescan_in_flight);
+                    let refresh = std::mem::take(&mut self.rescan_view_refresh);
                     self.rescan_rx = None;
                     if self.optimistic_epoch != self.rescan_kick_epoch {
                         // A move/flag mutation landed after this walk was
@@ -3356,8 +3393,9 @@ impl InboxScreen {
                             covered
                         );
                         self.pending_dirty.extend(covered);
+                        self.pending_view_refresh |= refresh;
                     } else {
-                        self.apply_rescan(data, &covered);
+                        self.apply_rescan(data, &covered, refresh);
                     }
                 }
                 Ok(Err(msg)) => {
@@ -3375,8 +3413,14 @@ impl InboxScreen {
 
         // 3. Kick a fresh rescan when there's pending work and no
         //    in-flight worker. Coalesce all pending dirt into one call.
-        if self.rescan_rx.is_none() && !self.pending_dirty.is_empty() {
+        let refresh_due = self.pending_view_refresh
+            && self
+                .view_refresh_after
+                .is_none_or(|deadline| Instant::now() >= deadline);
+        if self.rescan_rx.is_none() && (!self.pending_dirty.is_empty() || refresh_due) {
             let dirty = std::mem::take(&mut self.pending_dirty);
+            self.rescan_view_refresh = std::mem::take(&mut self.pending_view_refresh);
+            self.view_refresh_after = None;
             log::debug!(
                 "poll_watch: kicking rescan for {:?} (scope account={:?} folder={:?})",
                 dirty,
@@ -3400,40 +3444,38 @@ impl InboxScreen {
         }
     }
 
-    /// Apply a per-folder rescan payload. `folder_stats` is always
-    /// replaced (counts may have shifted across both `[all]` and per-
-    /// account groups). The list `scan` is replaced only when the
-    /// current scope's folder was actually re-walked under an account
-    /// that intersects the scope; otherwise the rescan affected other
-    /// scopes and we leave the visible rows alone. Selection is
-    /// preserved by `msgid` when possible, snapping to row 0 when the
-    /// previously-selected message is no longer present.
-    fn apply_rescan(&mut self, data: scan::ScanData, dirty: &HashSet<(String, String)>) {
+    /// Update the sidebar and refresh conversations when a contributing folder
+    /// changed, or when an optimistic local index write requested a refresh.
+    fn apply_rescan(
+        &mut self,
+        data: scan::ScanData,
+        dirty: &HashSet<(String, String)>,
+        refresh: bool,
+    ) {
         self.folder_stats = data.groups;
         self.scanned_folders.extend(dirty.iter().cloned());
-        let view_touched = dirty.iter().any(|(account, folder)| {
-            folder == &self.current_folder
-                && match &self.current_account {
-                    None => true,
-                    Some(scope) => scope == account,
-                }
-        });
+        let view_touched = refresh
+            || dirty.iter().any(|(account, folder)| {
+                views::affected_by(&self.current_folder, folder)
+                    && self
+                        .current_account
+                        .as_ref()
+                        .is_none_or(|scope| scope == account)
+            });
         if !view_touched {
-            log::debug!(
-                "apply_rescan: dirty {dirty:?} does not touch current view (account={:?} folder={:?}); list left unchanged",
-                self.current_account,
-                self.current_folder
-            );
             return;
         }
-        log::debug!(
-            "apply_rescan: view touched by {dirty:?}; refreshing list ({} rows)",
-            data.threads.len()
-        );
-        self.replace_threaded_rows(data.threads);
+        if data.scope.0 != self.current_account || data.scope.1 != self.current_folder {
+            // The worker captured another scope while the user navigated.
+            self.request_view_refresh();
+            return;
+        }
+        self.switch_rx = None;
+        let fallback = if refresh { self.selected } else { 0 };
+        self.replace_threaded_rows(data.threads, fallback);
     }
 
-    fn replace_threaded_rows(&mut self, rows: Vec<ThreadedRow>) {
+    fn replace_threaded_rows(&mut self, rows: Vec<ThreadedRow>, fallback: usize) {
         let old_ref = self.selected_row().map(|t| MsgRef::of(&t.row));
         let old_anchor = self
             .list_visual
@@ -3445,7 +3487,7 @@ impl InboxScreen {
             self.selected = old_ref
                 .as_ref()
                 .and_then(|target| self.visible_position(target))
-                .unwrap_or(0);
+                .unwrap_or_else(|| fallback.min(self.visible_len().saturating_sub(1)));
             self.list_visual = old_anchor
                 .as_ref()
                 .and_then(|target| self.visible_position(target));
@@ -4249,7 +4291,7 @@ mod focus_nav_tests {
         let mut refreshed = rows;
         refreshed.insert(0, row("new", 0, true));
         refreshed.insert(4, row("a3", 1, false));
-        app.inbox_mut().replace_threaded_rows(refreshed);
+        app.inbox_mut().replace_threaded_rows(refreshed, 0);
         assert_eq!(app.inbox().selected_msgid().as_deref(), Some("b"));
         assert_eq!(app.inbox().list_len(), 4);
         assert_eq!(app.inbox().collapsed_summary(1), Some((4, 2)));
@@ -5082,20 +5124,25 @@ Date: Thu, 28 May 2026 12:00:00 +0000\r\n\
         assert!(folders.contains(&"INBOX"));
         assert!(folders.contains(&"Sent"));
 
-        // INBOX → Sent (next in canonical order: INBOX, then Sent).
-        // current_folder updates synchronously; the rows land off-thread.
-        app.cycle_folder(true);
-        assert_eq!(app.inbox().current_folder, "Sent");
-        drain_switch(&mut app);
-        assert_eq!(app.inbox().threaded().len(), 1);
-
-        // Wrap back to INBOX.
-        app.cycle_folder(true);
-        assert_eq!(app.inbox().current_folder, "INBOX");
-        drain_switch(&mut app);
-        assert_eq!(app.inbox().threaded().len(), 1);
-
-        // And cycle backwards lands on Sent again.
+        // Virtual conversation views sit between INBOX and physical folders.
+        for (folder, count) in [(views::WAITING, 1), (views::ACTIVE, 2), ("Sent", 1)] {
+            app.cycle_folder(true);
+            assert_eq!(app.inbox().current_folder, folder);
+            drain_switch(&mut app);
+            assert_eq!(app.inbox().threaded().len(), count);
+        }
+        // Continue through the account group, then wrap to the unified view.
+        for (account, folder) in [
+            (Some("personal"), "INBOX"),
+            (Some("personal"), views::WAITING),
+            (Some("personal"), views::ACTIVE),
+            (Some("personal"), "Sent"),
+            (None, "INBOX"),
+        ] {
+            app.cycle_folder(true);
+            assert_eq!(app.inbox().current_account.as_deref(), account);
+            assert_eq!(app.inbox().current_folder, folder);
+        }
         app.cycle_folder(false);
         assert_eq!(app.inbox().current_folder, "Sent");
     }
@@ -5125,16 +5172,17 @@ Date: Thu, 28 May 2026 12:00:00 +0000\r\n\
         assert_eq!(app.inbox().current_account, None);
         assert_eq!(app.inbox().current_folder, "INBOX");
 
-        // [all] INBOX → [personal] INBOX → [work] INBOX → wrap [all].
-        app.cycle_folder(true);
-        assert_eq!(app.inbox().current_account.as_deref(), Some("personal"));
-        assert_eq!(app.inbox().current_folder, "INBOX");
-
-        app.cycle_folder(true);
-        assert_eq!(app.inbox().current_account.as_deref(), Some("work"));
-        assert_eq!(app.inbox().current_folder, "INBOX");
-
-        app.cycle_folder(true);
+        // Every account group includes its own Waiting and Active views.
+        for account in [None, Some("personal"), Some("work")] {
+            assert_eq!(app.inbox().current_account.as_deref(), account);
+            assert_eq!(app.inbox().current_folder, "INBOX");
+            for folder in [views::WAITING, views::ACTIVE] {
+                app.cycle_folder(true);
+                assert_eq!(app.inbox().current_account.as_deref(), account);
+                assert_eq!(app.inbox().current_folder, folder);
+            }
+            app.cycle_folder(true);
+        }
         assert_eq!(app.inbox().current_account, None);
         assert_eq!(app.inbox().current_folder, "INBOX");
     }
@@ -5509,6 +5557,120 @@ Date: Thu, 28 May 2026 12:00:00 +0000\r\n\
         )
         .unwrap();
         (cfg, tmp.path().join("index.sqlite"))
+    }
+
+    #[test]
+    fn conversation_views_follow_sent_replies_and_local_moves() {
+        let tmp = TempDir::new().unwrap();
+        let (mut cfg, cache) = one_account_two_folders(&tmp);
+        cfg.ui.startup_view = StartupView::Active;
+        let account = cfg.accounts.get_mut("personal").unwrap();
+        account.trash = Some("Trash".into());
+        account.archive = Some("Archive".into());
+        let root = account.maildir.clone();
+        let sent_reply = root.join(".Sent/cur/followup:2,S");
+        fs::write(&sent_reply, b"Message-ID: <followup@x>\r\nIn-Reply-To: <inbox-1@x>\r\nReferences: <inbox-1@x>\r\nDate: Sat, 3 Jan 1970 00:00:00 +0000\r\nFrom: Tester <tester@example.invalid>\r\nSubject: Re: hi\r\n\r\nfollowup\r\n").unwrap();
+        let mut app = App::new(&cfg, cache.clone(), None, None);
+        drain_scan(&mut app, &cfg);
+
+        assert_eq!(app.inbox().current_folder, views::ACTIVE);
+        assert_eq!(app.inbox().threaded().len(), 3);
+        cmdline::dispatch("inbox", &mut app, &cfg);
+        drain_switch(&mut app);
+        assert_eq!(
+            app.inbox()
+                .threaded()
+                .iter()
+                .map(|t| (&*t.row.msgid, &*t.row.folder, t.depth))
+                .collect::<Vec<_>>(),
+            [("inbox-1@x", "INBOX", 0), ("followup@x", "Sent", 1)]
+        );
+        cmdline::dispatch("waiting", &mut app, &cfg);
+        drain_switch(&mut app);
+        assert_eq!(app.inbox().threaded().len(), 3);
+        let waiting_count = |app: &App| {
+            app.inbox()
+                .folder_stats
+                .iter()
+                .find(|group| group.scope.is_none())
+                .unwrap()
+                .folders
+                .iter()
+                .find(|stat| stat.folder == views::WAITING)
+                .unwrap()
+                .total
+        };
+        assert_eq!(waiting_count(&app), 2);
+
+        // A newly received reply in another folder removes a sent-only
+        // conversation from Waiting even with the filesystem watcher disabled.
+        let archive = root.join(".Archive/cur");
+        fs::create_dir_all(&archive).unwrap();
+        fs::write(archive.join("answer:2,S"), b"Message-ID: <answer@x>\r\nIn-Reply-To: <sent-1@x>\r\nReferences: <sent-1@x>\r\nDate: Sun, 4 Jan 1970 00:00:00 +0000\r\nFrom: Morgan <morgan@example.invalid>\r\nSubject: Re: sent\r\n\r\nanswer\r\n").unwrap();
+        app.inbox_mut()
+            .pending_dirty
+            .insert(("personal".into(), "Archive".into()));
+        let drain_refresh = |app: &mut App, cfg: &Config| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.poll_watch(cfg);
+                if app.inbox().rescan_rx.is_none()
+                    && app.inbox().pending_dirty.is_empty()
+                    && !app.inbox().pending_view_refresh
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "view refresh timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        drain_refresh(&mut app, &cfg);
+        assert_eq!(waiting_count(&app), 1);
+        assert_eq!(app.inbox().threaded().len(), 2);
+
+        // Search all Sent messages, but determine Waiting from every ordinary
+        // folder (including Archive, which is outside this search's haystack).
+        cfg.search.global_folders = vec!["Sent".into()];
+        app.enter_search_global(&cfg);
+        app.inbox_mut().search_picker.as_mut().unwrap().query =
+            TextInput::from_string("is:waiting is:sent");
+        app.inbox_mut()
+            .search_picker
+            .as_mut()
+            .unwrap()
+            .query_changed();
+        app.exit_search_commit();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.mode == Mode::Search {
+            app.poll_search_picker();
+            assert!(Instant::now() < deadline, "search timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.inbox().list_len(), 1);
+        assert_eq!(app.inbox().selected_msgid().as_deref(), Some("followup@x"));
+        app.clear_search();
+
+        // D moves the actual Inbox and Sent copies and rebuilds the smart
+        // views from the updated index without a destination disk rescan.
+        app.inbox_mut().fold_thread(ThreadFold::CloseAll);
+        cmdline::trash_thread_selected(&mut app, &cfg);
+        drain_refresh(&mut app, &cfg);
+        assert!(app.inbox().threaded().is_empty());
+        assert_eq!(waiting_count(&app), 0);
+        let index = Index::open(&cache).unwrap();
+        assert!(
+            index
+                .get("inbox-1@x", "personal", "Trash")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            index
+                .get("followup@x", "personal", "Trash")
+                .unwrap()
+                .is_some()
+        );
+        assert!(index.get("sent-1@x", "personal", "Sent").unwrap().is_some());
     }
 
     #[test]

@@ -127,7 +127,11 @@ fn tab_label(screen: &Screen) -> String {
     match screen {
         Screen::Inbox(i) => {
             let account = i.current_account.as_deref().unwrap_or("all");
-            inbox_label(account, &i.current_folder, INBOX_LABEL_WIDTH)
+            inbox_label(
+                account,
+                crate::store::views::display_name(&i.current_folder),
+                INBOX_LABEL_WIDTH,
+            )
         }
         Screen::Compose(c) => {
             let dirty = if c.body_is_dirty() { "*" } else { "" };

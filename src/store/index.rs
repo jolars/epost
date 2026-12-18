@@ -269,6 +269,19 @@ impl Index {
         account: Option<&str>,
         folders: Option<&[String]>,
     ) -> Result<Vec<MessageRow>> {
+        self.list_rows(account, folders, false)
+    }
+
+    pub fn list_conversation_rows(&self, account: Option<&str>) -> Result<Vec<MessageRow>> {
+        self.list_rows(account, None, true)
+    }
+
+    fn list_rows(
+        &self,
+        account: Option<&str>,
+        folders: Option<&[String]>,
+        conversations: bool,
+    ) -> Result<Vec<MessageRow>> {
         let cols = "msgid, account, folder, path, date, from_addr, subject, in_reply, refs, flags";
         // Build the WHERE + params on the fly. SQLite caps SQLITE_MAX_VARIABLE_NUMBER
         // at 999 by default; the global_folders config tops out at a handful in
@@ -292,6 +305,9 @@ impl Index {
             for f in folders {
                 params_vec.push(f.clone().into());
             }
+        }
+        if conversations {
+            where_parts.push("folder NOT IN ('Drafts', 'Spam', 'Trash')".into());
         }
         if !where_parts.is_empty() {
             sql.push_str(" WHERE ");

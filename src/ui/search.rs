@@ -5,9 +5,11 @@
 //! Matches cover the subject and sender.
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
-use nucleo_matcher::{Config as NConfig, Matcher, Utf32String};
+use nucleo_matcher::{Config as NConfig, Matcher, Utf32Str, Utf32String};
+use std::collections::HashSet;
 
 use crate::store::index::MessageRow;
+use crate::store::views::{self, MessageKey, message_key};
 use crate::ui::app::MsgRef;
 use crate::ui::text_input::TextInput;
 
@@ -22,6 +24,8 @@ pub struct SearchState {
     /// Owned message rows the matcher scores against. Captured once at
     /// mode entry from `Index::list_scope` so keystrokes don't re-query.
     pub haystack: Vec<MessageRow>,
+    waiting: HashSet<MessageKey>,
+    sent: HashSet<MessageKey>,
     /// Pre-built haystack strings (`"<subject> <from>"`) in nucleo's
     /// preferred form, indexed in sync with `haystack`.
     haystack_strs: Vec<Utf32String>,
@@ -39,11 +43,8 @@ pub struct SearchState {
 
 #[derive(Debug, Clone)]
 pub enum SearchKind {
-    /// `g/` — within `(account, folder)`. All results share the active
-    /// scope; the folder column in the list pane is redundant but kept
-    /// for visual consistency with global results. `account` and
-    /// `folder` are recorded for future scope-aware affordances
-    /// (e.g. surfacing the active scope in the status line).
+    /// `g/` — within the current physical or virtual conversation view.
+    /// Results retain their actual folder, including cross-folder context.
     Local {
         #[allow(dead_code)]
         account: Option<String>,
@@ -67,8 +68,27 @@ impl SearchKind {
     }
 }
 
+enum Filter {
+    Waiting,
+    Unread,
+    Flagged,
+    Sent,
+    From(Pattern),
+    Subject(Pattern),
+}
+
+fn pattern(text: &str) -> Pattern {
+    Pattern::parse(text, CaseMatching::Smart, Normalization::Smart)
+}
+
 impl SearchState {
-    pub fn new(kind: SearchKind, haystack: Vec<MessageRow>, prior_msgid: Option<String>) -> Self {
+    pub fn new(
+        kind: SearchKind,
+        haystack: Vec<MessageRow>,
+        prior_msgid: Option<String>,
+        waiting: HashSet<MessageKey>,
+        sent: HashSet<MessageKey>,
+    ) -> Self {
         let haystack_strs: Vec<Utf32String> = haystack
             .iter()
             .map(|r| {
@@ -98,6 +118,8 @@ impl SearchState {
             kind,
             query: TextInput::new(),
             haystack,
+            waiting,
+            sent,
             haystack_strs,
             folder_priority,
             results: Vec::new(),
@@ -138,11 +160,57 @@ impl SearchState {
             return;
         }
         let mut matcher = Matcher::new(NConfig::DEFAULT);
-        let pattern = Pattern::parse(q, CaseMatching::Smart, Normalization::Smart);
+        let mut filters = Vec::new();
+        let mut words = Vec::new();
+        for word in q.split_whitespace() {
+            match word {
+                "is:waiting" => filters.push(Filter::Waiting),
+                "is:unread" => filters.push(Filter::Unread),
+                "is:flagged" => filters.push(Filter::Flagged),
+                "is:sent" => filters.push(Filter::Sent),
+                value if value.starts_with("from:") && value.len() > 5 => {
+                    filters.push(Filter::From(pattern(&value[5..])));
+                }
+                value if value.starts_with("subject:") && value.len() > 8 => {
+                    filters.push(Filter::Subject(pattern(&value[8..])));
+                }
+                _ => words.push(word),
+            }
+        }
+        let free = pattern(&words.join(" "));
+        let mut scratch = Vec::new();
         let mut scored: Vec<(usize, u32)> = Vec::new();
         for (i, hs) in self.haystack_strs.iter().enumerate() {
-            if let Some(score) = pattern.score(hs.slice(..), &mut matcher) {
-                scored.push((i, score));
+            let row = &self.haystack[i];
+            let mut score = 0u32;
+            let matches = filters.iter().all(|filter| {
+                let field_score = match filter {
+                    Filter::Waiting => (views::is_conversation_folder(&row.folder)
+                        && self.waiting.contains(&message_key(row)))
+                    .then_some(0),
+                    Filter::Unread => (!row.flags.contains('S')).then_some(0),
+                    Filter::Flagged => row.flags.contains('F').then_some(0),
+                    Filter::Sent => {
+                        (row.folder == "Sent" || self.sent.contains(&message_key(row))).then_some(0)
+                    }
+                    Filter::From(p) => p.score(
+                        Utf32Str::new(row.from_addr.as_deref().unwrap_or(""), &mut scratch),
+                        &mut matcher,
+                    ),
+                    Filter::Subject(p) => p.score(
+                        Utf32Str::new(row.subject.as_deref().unwrap_or(""), &mut scratch),
+                        &mut matcher,
+                    ),
+                };
+                if let Some(field_score) = field_score {
+                    score = score.saturating_add(field_score);
+                    true
+                } else {
+                    false
+                }
+            });
+            if matches && let Some(free_score) = free.score(hs.slice(..), &mut matcher) {
+                scored.push((i, score.saturating_add(free_score)));
             }
         }
         let prio = &self.folder_priority;
@@ -204,6 +272,49 @@ mod tests {
     }
 
     #[test]
+    fn composable_filters_match_fields_and_conversation_status() {
+        let mut original = row(
+            "received",
+            "Status report",
+            "Morgan Cho <morgan@x>",
+            "INBOX",
+        );
+        original.flags = "F".into();
+        let outgoing = row("sent", "Re: Status report", "Me <me@x>", "Sent");
+        let unrelated = row("other", "Morgan and the report", "Alice <alice@x>", "INBOX");
+        let waiting = HashSet::from([message_key(&original), message_key(&outgoing)]);
+        let sent = HashSet::from([message_key(&outgoing)]);
+        let mut s = SearchState::new(
+            SearchKind::Global {
+                account: None,
+                folders: vec![],
+            },
+            vec![original, outgoing, unrelated],
+            None,
+            waiting,
+            sent,
+        );
+        for (query, expected) in [
+            ("is:waiting", vec!["received", "sent"]),
+            ("from:morgan is:waiting", vec!["received"]),
+            ("from:morgan is:flagged is:unread report", vec!["received"]),
+            ("subject:status is:sent", vec!["sent"]),
+            ("is:waiting is:sent is:flagged", vec![]),
+        ] {
+            s.query = TextInput::from_string(query);
+            s.refresh();
+            assert_eq!(
+                s.results
+                    .iter()
+                    .map(|(i, _)| s.haystack[*i].msgid.as_str())
+                    .collect::<Vec<_>>(),
+                expected,
+                "query {query}"
+            );
+        }
+    }
+
+    #[test]
     fn empty_query_shows_everything() {
         let hs = vec![
             row("<a>", "alpha", "", "INBOX"),
@@ -216,6 +327,8 @@ mod tests {
             },
             hs,
             None,
+            HashSet::new(),
+            HashSet::new(),
         );
         assert_eq!(s.results.len(), 2);
     }
@@ -234,6 +347,8 @@ mod tests {
             },
             hs,
             None,
+            HashSet::new(),
+            HashSet::new(),
         );
         for c in "welcome".chars() {
             s.query.insert_char(c);
@@ -258,6 +373,8 @@ mod tests {
             },
             hs,
             None,
+            HashSet::new(),
+            HashSet::new(),
         );
         for c in "report".chars() {
             s.query.insert_char(c);
@@ -283,6 +400,8 @@ mod tests {
             },
             hs,
             None,
+            HashSet::new(),
+            HashSet::new(),
         );
         s.drop_msg(&MsgRef {
             msgid: "<a>".into(),
@@ -303,6 +422,8 @@ mod tests {
             },
             hs,
             None,
+            HashSet::new(),
+            HashSet::new(),
         );
         s.patch_msg(
             &MsgRef {

@@ -15,13 +15,14 @@ pub fn build_threads(rows: Vec<MessageRow>) -> Vec<ThreadedRow> {
 
     // Index rows by msgid for parent lookup. The same msgid can appear
     // more than once in a unified `[all]` view (the same list mail
-    // delivered to two accounts is two distinct rows now); keep the first
-    // as the parent anchor — threading only needs *a* present ancestor,
-    // and the duplicates render as their own thread roots, which is
-    // correct: they are separate deliveries the user can act on per-row.
-    let mut by_msgid: HashMap<String, usize> = HashMap::new();
+    // delivered to two accounts is two distinct rows). Prefer an ancestor
+    // on the same account, falling back to another account's copy if needed.
+    // Separate deliveries remain separately actionable.
+    let mut by_msgid: HashMap<&str, usize> = HashMap::new();
+    let mut by_account: HashMap<(&str, &str), usize> = HashMap::new();
     for (i, r) in rows.iter().enumerate() {
-        by_msgid.entry(r.msgid.clone()).or_insert(i);
+        by_msgid.entry(&r.msgid).or_insert(i);
+        by_account.entry((&r.account, &r.msgid)).or_insert(i);
     }
 
     // Each present message has at most one parent: the last present ancestor
@@ -31,7 +32,9 @@ pub fn build_threads(rows: Vec<MessageRow>) -> Vec<ThreadedRow> {
     for (i, r) in rows.iter().enumerate() {
         let candidates = r.refs.iter().rev().chain(r.in_reply.as_ref());
         for c in candidates {
-            if let Some(&p) = by_msgid.get(c)
+            if let Some(&p) = by_account
+                .get(&(r.account.as_str(), c.as_str()))
+                .or_else(|| by_msgid.get(c.as_str()))
                 && p != i
             {
                 parent[i] = Some(p);
@@ -47,22 +50,10 @@ pub fn build_threads(rows: Vec<MessageRow>) -> Vec<ThreadedRow> {
             children[*p].push(i);
         }
     }
-    let mut latest_in_subtree: Vec<i64> = rows.iter().map(|r| r.date).collect();
-    // Iterate from "deepest" first by processing in date-descending order; for
-    // a small N this is fine and avoids a recursive walk for the bound.
-    let mut order: Vec<usize> = (0..rows.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(rows[i].date));
-    for &i in &order {
-        if let Some(p) = parent[i]
-            && latest_in_subtree[i] > latest_in_subtree[p]
-        {
-            latest_in_subtree[p] = latest_in_subtree[i];
-        }
-    }
-
-    // Roots = nodes with no parent (or whose parent isn't in our slice).
+    // Roots have no parent. Date sorting uses the actual descendants rather
+    // than assuming message timestamps follow parent/child order.
     let mut roots: Vec<usize> = (0..rows.len()).filter(|i| parent[*i].is_none()).collect();
-    roots.sort_by_key(|&i| std::cmp::Reverse(latest_in_subtree[i]));
+    roots.sort_by_cached_key(|&i| std::cmp::Reverse(latest_date(i, &children, &rows)));
 
     // Sort children by date ascending so the reply chain reads top-down.
     for siblings in children.iter_mut() {
@@ -83,6 +74,12 @@ pub fn build_threads(rows: Vec<MessageRow>) -> Vec<ThreadedRow> {
         }
     }
     out
+}
+
+fn latest_date(i: usize, children: &[Vec<usize>], rows: &[MessageRow]) -> i64 {
+    children[i].iter().fold(rows[i].date, |latest, &child| {
+        latest.max(latest_date(child, children, rows))
+    })
 }
 
 fn walk(

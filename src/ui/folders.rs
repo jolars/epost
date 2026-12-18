@@ -6,6 +6,7 @@ use ratatui::widgets::{List, ListItem, ListState};
 
 use crate::store::index::FolderStat;
 use crate::store::scan::AccountFolderStats;
+use crate::store::views;
 use crate::ui::app::{InboxScreen, Pane, ScanState};
 use crate::ui::style::pane_block;
 use crate::ui::width::{disp_w, truncate_to};
@@ -154,13 +155,13 @@ fn build_entries(groups: &[AccountFolderStats]) -> Vec<SidebarEntry> {
     out
 }
 
-/// INBOX always pinned to the top; everything else alphabetical. Tuple
-/// sort key so the comparison is plain `Ord` without a custom impl.
+/// Inbox and the virtual views are pinned above the other physical folders.
 pub(crate) fn folder_sort_key(name: &str) -> (u8, String) {
-    if name == DEFAULT_FOLDER {
-        (0, String::new())
-    } else {
-        (1, name.to_string())
+    match name {
+        DEFAULT_FOLDER => (0, String::new()),
+        views::WAITING => (1, String::new()),
+        views::ACTIVE => (2, String::new()),
+        _ => (3, name.to_string()),
     }
 }
 
@@ -181,7 +182,15 @@ fn render_entry(entry: &SidebarEntry, width: usize) -> Line<'static> {
             total,
             unread,
             ..
-        } => render_folder_row(name, *total, *unread, width),
+        } => {
+            let mut line = render_folder_row(views::display_name(name), *total, *unread, width);
+            if views::is_virtual(name)
+                && let Some(label) = line.spans.first_mut()
+            {
+                label.style = label.style.fg(Color::Magenta);
+            }
+            line
+        }
     }
 }
 

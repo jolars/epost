@@ -10,7 +10,8 @@ use crate::mail::layout::Layout;
 use crate::mail::parse;
 use crate::store::AccountSpec;
 use crate::store::index::{FolderStat, Index, MessageRow};
-use crate::store::thread::{ThreadedRow, build_threads};
+use crate::store::thread::ThreadedRow;
+use crate::store::views;
 use crate::ui::events::AppEvent;
 
 /// Per-scope folder stats: `scope = None` is the unified "[all]" group;
@@ -29,6 +30,7 @@ pub struct AccountFolderStats {
 pub struct ScanData {
     pub threads: Vec<ThreadedRow>,
     pub groups: Vec<AccountFolderStats>,
+    pub scope: (Option<String>, String),
 }
 
 pub type ScanResult = std::result::Result<ScanData, String>;
@@ -112,10 +114,9 @@ fn switch_run(
     folder: &str,
 ) -> std::result::Result<Vec<ThreadedRow>, String> {
     let idx = Index::open(cache_path).map_err(|e| format!("open index: {e:#}"))?;
-    let rows = idx
-        .list_folder(account, folder)
-        .map_err(|e| format!("list {folder}: {e:#}"))?;
-    Ok(build_threads(rows))
+    views::load(&idx, account, folder)
+        .map(|projection| projection.rows)
+        .map_err(|e| format!("list {}: {e:#}", views::display_name(folder)))
 }
 
 fn run_inbox_only(
@@ -133,13 +134,7 @@ fn run_inbox_only(
         let found = scan_folder(&spec.name, &inbox.path, &inbox.label, &mut idx, &mut report)?;
         idx.prune_folder(&spec.name, &inbox.label, &found)?;
     }
-    let (scope_account, scope_folder) = current_scope;
-    let rows = idx.list_folder(scope_account.as_deref(), scope_folder)?;
-    let groups = build_groups(&idx, accounts)?;
-    Ok(ScanData {
-        threads: build_threads(rows),
-        groups,
-    })
+    build_data(&idx, accounts, current_scope)
 }
 
 fn run_catchup(
@@ -167,13 +162,7 @@ fn run_catchup(
             idx.prune_folder(&spec.name, &binding.label, &found)?;
         }
     }
-    let (scope_account, scope_folder) = current_scope;
-    let rows = idx.list_folder(scope_account.as_deref(), scope_folder)?;
-    let groups = build_groups(&idx, accounts)?;
-    Ok(ScanData {
-        threads: build_threads(rows),
-        groups,
-    })
+    build_data(&idx, accounts, current_scope)
 }
 
 /// Enumerate every `(account, folder)` the eager + catch-up workers
@@ -198,23 +187,54 @@ pub fn enumerate_folders(accounts: &[AccountSpec]) -> HashSet<(String, String)> 
 /// holds no mail still shows in the sidebar at `0/0`. The `[all]` group
 /// gets the union of every account's labels; per-account groups get
 /// just that account's labels.
-fn build_groups(idx: &Index, accounts: &[AccountSpec]) -> Result<Vec<AccountFolderStats>> {
+fn build_data(
+    idx: &Index,
+    accounts: &[AccountSpec],
+    scope: &(Option<String>, String),
+) -> Result<ScanData> {
+    let projection = views::load(idx, scope.0.as_deref(), &scope.1)?;
+    let groups = build_groups(idx, accounts, scope.0.as_deref(), &projection.stats)?;
+    Ok(ScanData {
+        threads: projection.rows,
+        groups,
+        scope: scope.clone(),
+    })
+}
+
+fn build_groups(
+    idx: &Index,
+    accounts: &[AccountSpec],
+    current_account: Option<&str>,
+    current_virtual_stats: &[FolderStat],
+) -> Result<Vec<AccountFolderStats>> {
     let mut groups = Vec::with_capacity(accounts.len() + 1);
     let all_labels = accounts
         .iter()
         .flat_map(|s| s.folders.iter())
         .map(|b| b.label.as_str());
+    let mut all_folders = fill_configured_folders(idx.folder_stats(None)?, all_labels);
+    if current_account.is_none() {
+        all_folders.extend_from_slice(current_virtual_stats);
+    } else {
+        all_folders.extend(views::metadata(idx, None)?.stats);
+    }
     groups.push(AccountFolderStats {
         scope: None,
-        folders: fill_configured_folders(idx.folder_stats(None)?, all_labels),
+        folders: all_folders,
     });
     let mut specs: Vec<&AccountSpec> = accounts.iter().collect();
     specs.sort_by(|a, b| a.name.cmp(&b.name));
     for spec in specs {
         let labels = spec.folders.iter().map(|b| b.label.as_str());
+        let mut folders = fill_configured_folders(idx.folder_stats(Some(&spec.name))?, labels);
+        if current_account == Some(spec.name.as_str()) {
+            folders.extend_from_slice(current_virtual_stats);
+        } else {
+            folders.extend(views::metadata(idx, Some(&spec.name))?.stats);
+        }
         groups.push(AccountFolderStats {
             scope: Some(spec.name.clone()),
-            folders: fill_configured_folders(idx.folder_stats(Some(&spec.name))?, labels),
+            folders,
         });
     }
     Ok(groups)
@@ -295,14 +315,8 @@ fn rescan_run(
         let found = scan_folder(account, &binding.path, folder, &mut idx, &mut report)?;
         idx.prune_folder(account, folder, &found)?;
     }
-    let (scope_account, scope_folder) = current_scope;
-    let rows = idx.list_folder(scope_account.as_deref(), scope_folder)?;
     let acc_vec: Vec<AccountSpec> = accounts.values().cloned().collect();
-    let groups = build_groups(&idx, &acc_vec)?;
-    Ok(ScanData {
-        threads: build_threads(rows),
-        groups,
-    })
+    build_data(&idx, &acc_vec, current_scope)
 }
 
 #[derive(Debug, Default, Clone, Copy)]

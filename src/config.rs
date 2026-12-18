@@ -54,6 +54,8 @@ pub struct Ui {
     pub list: bool,
     #[serde(default = "yes")]
     pub reader: bool,
+    #[serde(default)]
+    pub startup_view: StartupView,
 }
 
 impl Default for Ui {
@@ -62,8 +64,18 @@ impl Default for Ui {
             sidebar: true,
             list: true,
             reader: true,
+            startup_view: StartupView::default(),
         }
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartupView {
+    #[default]
+    Inbox,
+    Waiting,
+    Active,
 }
 
 fn yes() -> bool {
@@ -851,6 +863,19 @@ mod tests {
             msg.contains("wat"),
             "expected error to mention unknown key, got: {msg}"
         );
+    }
+
+    #[test]
+    fn startup_view_defaults_to_inbox_and_accepts_virtual_views() {
+        let cfg = Config::default();
+        assert_eq!(cfg.ui.startup_view, StartupView::Inbox);
+        for (name, view) in [
+            ("waiting", StartupView::Waiting),
+            ("active", StartupView::Active),
+        ] {
+            let cfg: Config = toml::from_str(&format!("[ui]\nstartup_view = \"{name}\"")).unwrap();
+            assert_eq!(cfg.ui.startup_view, view);
+        }
     }
 
     #[test]

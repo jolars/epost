@@ -190,6 +190,7 @@ produce the same experience.
 sidebar = true       # folder pane visible at startup
 list    = true       # message list visible
 reader  = true       # reader visible
+startup_view = "inbox" # "inbox" | "waiting" | "active"
 
 [smtp]
 command = ["msmtp", "-t"]   # default; per-account overrides take precedence
@@ -378,15 +379,26 @@ regions plus a single-row status/cmdline at the bottom:
   (`NORMAL` / `READER` / `COMMAND` / etc.). Always visible.
 - **Folder sidebar:** the folder tree under the currently-selected account
   (or "all" for the unified inbox view). Resizable, toggleable.
-- **Message list:** threaded view; current selection drives the reader.
-  Toggleable.
+- **Message list:** conversation threads across Inbox, Sent, Archive, and
+  other configured ordinary folders. Each conversation is included in a
+  physical view when it contains a message from that folder. Copies of the
+  same message in one account are represented once, preferring the displayed
+  physical folder. Drafts, Spam, and Trash remain folder-local.
+  Virtual Waiting shows conversations whose latest unanswered message has
+  a Sent copy, and Active combines Waiting and Inbox. Both are projections
+  of the index; row identities and mutations always use the physical
+  message account and folder. Cross-folder projections and virtual counts
+  are rebuilt on workers after scans or local index changes. The selected
+  row drives the reader.
 - **Reader:** Block-IR rendered into cells; inline images draw on top via
   ratatui-image's stateful protocol (kitty/iTerm/sixel/halfblocks). Toggleable
   --- hiding the list expands the reader vertically.
 - **Cmdline / status:** single row. `:` enters Command mode. Otherwise
   displays transient status (sync result, error from compose, etc.).
 - **Search picker:** `/` opens a modal popup across the configured search
-  folders and `g/` searches only the current folder. Results are beside the
+  folders and `g/` searches the current conversation view. Search supports
+  composable filters for waiting, sent, unread, flagged, sender, and subject.
+  Results are beside the
   preview in wide terminals and above it in narrow terminals. Matching and
   preview parsing run on workers. Previewing a result does not mark it seen.
   Escape dismisses the picker, preserving the underlying view. Enter opens

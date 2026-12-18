@@ -2,6 +2,7 @@ pub mod index;
 pub mod scan;
 pub mod sync;
 pub mod thread;
+pub mod views;
 pub mod watch;
 
 use std::path::PathBuf;

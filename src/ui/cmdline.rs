@@ -174,6 +174,14 @@ pub fn dispatch(cmd: &str, app: &mut App, cfg: &Config) {
         "open-attachment" => open_attachment(app, &mut parts, cfg),
         "drag" => drag_attachment_cmd(app, &mut parts, cfg),
         "from" => switch_from(app, cfg, parts.next()),
+        "waiting" | "active" | "inbox" => {
+            let folder = match head {
+                "waiting" => crate::store::views::WAITING,
+                "active" => crate::store::views::ACTIVE,
+                _ => "INBOX",
+            };
+            app.switch_to_scope(app.inbox().current_account.clone(), folder);
+        }
         "account" => match parts.next() {
             None | Some("all") => app.switch_to_scope(None, "INBOX"),
             Some(name) if cfg.accounts.contains_key(name) => {
@@ -1437,6 +1445,43 @@ mod send_recovery_tests {
             fs::read_dir(tmp.path().join("Sent/cur")).unwrap().count(),
             1
         );
+    }
+
+    #[test]
+    fn sent_only_conversation_appears_in_waiting_without_watcher() {
+        let (_tmp, mut app, mut cfg) = setup(0);
+        cfg.watch.enabled = false;
+        dispatch("send", &mut app, &cfg);
+        finish(&mut app, &cfg);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll_watch(&cfg);
+            if app
+                .inbox()
+                .folder_stats
+                .iter()
+                .find(|group| group.scope.is_none())
+                .and_then(|group| {
+                    group
+                        .folders
+                        .iter()
+                        .find(|folder| folder.folder == crate::store::views::WAITING)
+                })
+                .is_some_and(|stat| stat.total == 1)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Sent did not reach Waiting");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        dispatch("waiting", &mut app, &cfg);
+        while app.inbox().threaded().is_empty() {
+            app.poll_switch();
+            assert!(Instant::now() < deadline, "Waiting did not load");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.inbox().threaded().len(), 1);
+        assert_eq!(app.inbox().selected_message_row().unwrap().folder, "Sent");
     }
 
     #[test]

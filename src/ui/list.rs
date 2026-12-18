@@ -62,7 +62,10 @@ pub fn draw(f: &mut Frame, area: Rect, inbox: &mut InboxScreen) {
         }
         ScanState::Ready(rows) if rows.is_empty() => {
             let widget = List::new(vec![ListItem::new(Line::from(Span::styled(
-                "INBOX is empty.",
+                format!(
+                    "{} is empty.",
+                    crate::store::views::display_name(&inbox.current_folder)
+                ),
                 Style::default().fg(Color::DarkGray),
             )))])
             .block(block);
@@ -363,12 +366,15 @@ fn render_row(
     let date_label = format_date(*date, now);
     let date_w = disp_w(&date_label);
     let indent = "  ".repeat(t.depth as usize);
-    let arrow = match folded {
+    let mut arrow = match folded {
         Some((count, 0)) => format!("▸ {count} "),
         Some((count, unread)) => format!("▸ {count} ({unread} unread) "),
         None if t.depth > 0 => "↳ ".into(),
         None => String::new(),
     };
+    if t.row.folder == "Sent" {
+        arrow.push_str("↗ ");
+    }
     let from = from_addr.as_deref().unwrap_or("(unknown)");
     let subject_text = subject.as_deref().unwrap_or("(no subject)");
     let unread = folded.map_or(!flags.contains('S'), |(_, unread)| unread > 0);

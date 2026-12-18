@@ -12,6 +12,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 
 use crate::mail::{html, parse};
 use crate::store::index::{Index, MessageRow};
+use crate::store::views;
 use crate::ui::app::{MsgRef, ParsedBody};
 use crate::ui::events::AppEvent;
 use crate::ui::reader;
@@ -59,18 +60,33 @@ impl SearchPicker {
         let path = cache_path.clone();
         let match_rx = spawn_match(wake.clone(), move || {
             let index = Index::open(&path).map_err(|e| format!("open index: {e:#}"))?;
-            let (account, folders) = match &worker_kind {
+            let (rows, waiting, sent) = match &worker_kind {
                 SearchKind::Local { account, folder } => {
-                    (account, Some(std::slice::from_ref(folder)))
+                    let projection = views::load(&index, account.as_deref(), folder)
+                        .map_err(|e| format!("list scope: {e:#}"))?;
+                    let mut rows: Vec<_> = projection.rows.into_iter().map(|t| t.row).collect();
+                    rows.sort_by_key(|row| std::cmp::Reverse(row.date));
+                    (rows, projection.waiting, projection.sent)
                 }
                 SearchKind::Global { account, folders } => {
-                    (account, (!folders.is_empty()).then_some(folders.as_slice()))
+                    let rows = index
+                        .list_scope(
+                            account.as_deref(),
+                            (!folders.is_empty()).then_some(folders.as_slice()),
+                        )
+                        .map_err(|e| format!("list scope: {e:#}"))?;
+                    let metadata = views::metadata(&index, account.as_deref())
+                        .map_err(|e| format!("waiting conversations: {e:#}"))?;
+                    (rows, metadata.waiting, metadata.sent)
                 }
             };
-            let rows = index
-                .list_scope(account.as_deref(), folders)
-                .map_err(|e| format!("list scope: {e:#}"))?;
-            Ok(SearchState::new(worker_kind, rows, prior_msgid))
+            Ok(SearchState::new(
+                worker_kind,
+                rows,
+                prior_msgid,
+                waiting,
+                sent,
+            ))
         });
         Self {
             kind,
@@ -356,7 +372,7 @@ fn content_areas(area: Rect) -> (Rect, Rect) {
 pub fn draw(f: &mut Frame, area: Rect, picker: &mut SearchPicker) {
     let popup = popup_rect(area);
     let title = match &picker.kind {
-        SearchKind::Local { folder, .. } => format!(" Search · {folder} "),
+        SearchKind::Local { folder, .. } => format!(" Search · {} ", views::display_name(folder)),
         SearchKind::Global { .. } => " Search · global ".into(),
     };
     f.buffer_mut()
