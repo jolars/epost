@@ -181,6 +181,19 @@ fuzzy-filter the current directory. The same drop-down appears while typing
 Directory reads and fuzzy matching run in the background. Files are read when
 you send the message, so you can still edit an attachment after adding it.
 
+## Message source
+
+Select a message in the message list or search results and use these commands:
+
+- `:raw` opens the original message source as a text file using `[reader].browser`.
+- `:yank-raw` copies the complete source using `[reader].clipboard` or OSC 52.
+  For large messages, configure a clipboard command such as `["wl-copy"]`.
+- `:save-raw <path>` exports the original message as an `.eml` file. If the
+  path is a directory, epost saves `message.eml` in it. Existing files are
+  preserved.
+
+The source includes all headers, MIME parts, and encoded attachments.
+
 ## Copy and paste
 
 The composer's From, To, Cc, Bcc, and Subject fields support Vim selection

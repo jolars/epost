@@ -319,6 +319,7 @@ fn tick(
     app.poll_pending_sends(cfg);
     app.poll_sync();
     app.poll_clipboard();
+    ui::cmdline::poll_raw(app, cfg);
     ui::paste::poll(app, cfg);
     app.poll_address_book(cfg);
     ui::file_complete::poll(app);

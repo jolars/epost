@@ -319,6 +319,7 @@ pub struct App {
     /// fine because real fallback commands return in milliseconds.
     pub clipboard_rx: Option<Receiver<ClipboardResult>>,
     pub clipboard_read: Option<crate::ui::paste::PendingRead>,
+    pub raw_rx: Option<Receiver<cmdline::RawResult>>,
     /// Native address-book cache (recipients harvested from each
     /// account's Sent folder at startup). Empty until
     /// `address_book_rx` reports back; the compose popup just sees no
@@ -663,6 +664,7 @@ impl App {
             pending_sends: Vec::new(),
             clipboard_rx: None,
             clipboard_read: None,
+            raw_rx: None,
             address_book: AddressBook::new(),
             address_book_rx,
             address_ext_rx: None,

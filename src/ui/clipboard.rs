@@ -144,13 +144,18 @@ fn read_command(cmd: &[String], timeout: Duration) -> Result<String, String> {
 /// multiplexer detection is done once per call against the live env so
 /// tests can flip `TMUX` / `STY` between calls.
 pub fn yank(text: &str, cfg: &Config, event_tx: Option<&Sender<AppEvent>>) -> YankOutcome {
+    yank_bytes(text.as_bytes(), cfg, event_tx)
+}
+
+/// Copy the original bytes of a message without decoding its MIME or charset.
+pub fn yank_bytes(bytes: &[u8], cfg: &Config, event_tx: Option<&Sender<AppEvent>>) -> YankOutcome {
     let fallback = cfg.reader.clipboard.as_ref().filter(|c| !c.is_empty());
     if let Some(cmd) = fallback {
-        let rx = spawn_fallback(cmd.clone(), text.to_string(), event_tx.cloned());
+        let rx = spawn_fallback(cmd.clone(), bytes.to_vec(), event_tx.cloned());
         return YankOutcome::Spawned(rx);
     }
     let mux = detect_multiplexer();
-    let seq = wrap_for_multiplexer(&build_osc52(text), mux);
+    let seq = wrap_for_multiplexer(&build_osc52(bytes), mux);
     if seq.len() > OSC52_MAX_BYTES {
         return YankOutcome::Failed(format!(
             "payload too large for OSC 52 ({} bytes); set [reader].clipboard for large yanks",
@@ -167,8 +172,8 @@ pub fn yank(text: &str, cfg: &Config, event_tx: Option<&Sender<AppEvent>>) -> Ya
 /// can golden-check the byte shape without touching stdout. Always
 /// targets the `c` (clipboard) selection; we don't surface PRIMARY
 /// because terminals are inconsistent about it.
-fn build_osc52(text: &str) -> String {
-    let b64 = STANDARD.encode(text.as_bytes());
+fn build_osc52(bytes: impl AsRef<[u8]>) -> String {
+    let b64 = STANDARD.encode(bytes);
     format!("\x1b]52;c;{b64}\x1b\\")
 }
 
@@ -216,12 +221,12 @@ fn write_to_stdout(seq: &str) -> Result<(), String> {
 
 fn spawn_fallback(
     cmd: Vec<String>,
-    text: String,
+    bytes: Vec<u8>,
     event_tx: Option<Sender<AppEvent>>,
 ) -> Receiver<ClipboardResult> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = run_blocking(&cmd, &text);
+        let result = run_blocking(&cmd, &bytes);
         let _ = tx.send(result);
         if let Some(wake) = event_tx {
             let _ = wake.send(AppEvent::Wake);
@@ -230,7 +235,7 @@ fn spawn_fallback(
     rx
 }
 
-fn run_blocking(cmd: &[String], text: &str) -> ClipboardResult {
+fn run_blocking(cmd: &[String], bytes: &[u8]) -> ClipboardResult {
     if cmd.is_empty() {
         return Err("clipboard command not configured".into());
     }
@@ -246,7 +251,7 @@ fn run_blocking(cmd: &[String], text: &str) -> ClipboardResult {
         })?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(text.as_bytes())
+            .write_all(bytes)
             .map_err(|e| format!("write stdin: {e}"))?;
         // Drop closes the pipe; required so `wait` doesn't deadlock
         // against a child that's waiting on EOF.
@@ -262,7 +267,7 @@ fn run_blocking(cmd: &[String], text: &str) -> ClipboardResult {
             truncated.trim()
         ));
     }
-    Ok(text.len())
+    Ok(bytes.len())
 }
 
 #[cfg(test)]

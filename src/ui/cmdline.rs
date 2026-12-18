@@ -148,6 +148,16 @@ pub fn dispatch(cmd: &str, app: &mut App, cfg: &Config) {
                 app.status_error = Some("open: no parsed body".into());
             }
         },
+        "raw" => start_raw(app, RawAction::View(cfg.reader.browser.clone())),
+        "yank-raw" => start_raw(app, RawAction::Yank),
+        "save-raw" => {
+            let dest = cmd[head.len()..].trim();
+            if dest.is_empty() {
+                app.status_error = Some("save-raw: missing path".into());
+                return;
+            }
+            start_raw(app, RawAction::Save(dest.to_string()));
+        }
         "compose" => open_blank_compose(app, cfg),
         "sync" => dispatch_sync(app, cfg),
         "close" => {
@@ -206,6 +216,120 @@ pub fn dispatch(cmd: &str, app: &mut App, cfg: &Config) {
             app.status_error = Some(format!("unknown command: {other:?}"));
         }
     }
+}
+
+enum RawAction {
+    View(Vec<String>),
+    Yank,
+    Save(String),
+}
+
+pub enum RawOutput {
+    Status(String),
+    Bytes(Vec<u8>),
+}
+
+pub type RawResult = anyhow::Result<RawOutput>;
+
+fn start_raw(app: &mut App, action: RawAction) {
+    if app.active != 0 {
+        app.status_error = Some("raw: select a message in the inbox tab".into());
+        return;
+    }
+    let Some(row) = app.inbox().selected_message_row().cloned() else {
+        app.status_error = Some("raw: no selected message".into());
+        return;
+    };
+    if app.raw_rx.is_some() {
+        app.status_error = Some("raw: another source operation is running".into());
+        return;
+    }
+    let cache_path = app.cache_path.clone();
+    let wake = app.event_tx.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.raw_rx = Some(rx);
+    std::thread::spawn(move || {
+        let result = run_raw(action, &row, &cache_path);
+        let _ = tx.send(result);
+        if let Some(wake) = wake {
+            let _ = wake.send(crate::ui::events::AppEvent::Wake);
+        }
+    });
+}
+
+fn run_raw(
+    action: RawAction,
+    row: &crate::store::index::MessageRow,
+    cache_path: &std::path::Path,
+) -> RawResult {
+    use anyhow::Context;
+    use std::io::Write;
+    let bytes = match std::fs::read(&row.path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A watcher refresh may have updated the path since selection.
+            let index = crate::store::index::Index::open(cache_path)?;
+            let current = index
+                .get(&row.msgid, &row.account, &row.folder)?
+                .context("message is no longer indexed")?;
+            std::fs::read(&current.path).context("reading message source")?
+        }
+        result => result.context("reading message source")?,
+    };
+    match action {
+        RawAction::View(cmd) => {
+            browser::open_attachment(
+                &parse::Attachment {
+                    filename: "message.txt".into(),
+                    bytes,
+                },
+                &cmd,
+            )?;
+            Ok(RawOutput::Status("opening message source".into()))
+        }
+        RawAction::Yank => Ok(RawOutput::Bytes(bytes)),
+        RawAction::Save(dest) => {
+            let target =
+                resolve_save_path(Some(&dest), "message.eml").map_err(anyhow::Error::msg)?;
+            let parent = target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let mut tmp =
+                tempfile::NamedTempFile::new_in(parent).context("creating export file")?;
+            tmp.write_all(&bytes).context("writing message source")?;
+            tmp.persist_noclobber(&target)
+                .with_context(|| format!("saving {}", target.display()))?;
+            Ok(RawOutput::Status(format!("saved: {}", target.display())))
+        }
+    }
+}
+
+pub fn poll_raw(app: &mut App, cfg: &Config) {
+    use crate::ui::clipboard::{self, YankOutcome};
+    use std::sync::mpsc::TryRecvError;
+    let Some(rx) = &app.raw_rx else {
+        return;
+    };
+    let result = match rx.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("worker died")),
+    };
+    app.raw_rx = None;
+    app.status_error = Some(match result {
+        Ok(RawOutput::Status(status)) => status,
+        Ok(RawOutput::Bytes(bytes)) => {
+            match clipboard::yank_bytes(&bytes, cfg, app.event_tx.as_ref()) {
+                YankOutcome::Sent => format!("yanked {} bytes of message source", bytes.len()),
+                YankOutcome::Spawned(rx) => {
+                    app.clipboard_rx = Some(rx);
+                    "copying message source".into()
+                }
+                YankOutcome::Failed(e) => format!("yank-raw: {e}"),
+            }
+        }
+        Err(e) => format!("raw: {e:#}"),
+    });
 }
 
 /// The three account-config-driven move targets. Sits alongside `:mv
@@ -1489,6 +1613,85 @@ mod tests {
         let (mut app, cfg) = test_app();
         dispatch("open", &mut app, &cfg);
         assert!(app.status_error.is_some());
+    }
+
+    #[test]
+    fn raw_commands_preserve_original_message_bytes() {
+        use crate::store::index::MessageRow;
+        use crate::ui::app::ScanState;
+        use std::fs;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("mail");
+        let bytes =
+            b"Message-ID: <raw@example.test>\r\nSubject: =?utf-8?Q?Hi?=\r\n\r\n<raw>\xff\r\n";
+        fs::write(&source, bytes).unwrap();
+        let mut cfg = Config::default();
+        let copied = dir.path().join("clipboard");
+        let viewed = dir.path().join("viewed.txt");
+        cfg.reader.browser = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "test \"${2##*.}\" = txt && cp \"$2\" \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; rm -f \"$2\""
+                .into(),
+            "view".into(),
+            viewed.to_str().unwrap().into(),
+        ];
+        cfg.reader.clipboard = Some(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "cat > \"$1\"".into(),
+            "copy".into(),
+            copied.to_str().unwrap().into(),
+        ]);
+        let mut app = App::new(&cfg, dir.path().join("index.sqlite"), None, None);
+        app.inbox_mut().scan =
+            ScanState::Ready(crate::store::thread::build_threads(vec![MessageRow {
+                msgid: "raw@example.test".into(),
+                account: "test".into(),
+                folder: "INBOX".into(),
+                path: source.clone(),
+                date: 0,
+                from_addr: None,
+                subject: None,
+                in_reply: None,
+                refs: vec![],
+                flags: "".into(),
+            }]));
+        let finish = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.raw_rx.is_some() || app.clipboard_rx.is_some() {
+                assert!(Instant::now() < deadline, "raw command did not finish");
+                poll_raw(app, &cfg);
+                app.poll_clipboard();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let output = dir.path().join("original message.eml");
+        let command = format!("save-raw {}", output.display());
+        dispatch(&command, &mut app, &cfg);
+        finish(&mut app);
+        assert_eq!(fs::read(&output).unwrap(), bytes);
+        fs::write(&output, b"existing").unwrap();
+        dispatch(&command, &mut app, &cfg);
+        finish(&mut app);
+        assert_eq!(fs::read(&output).unwrap(), b"existing");
+        assert!(app.status_error.as_deref().unwrap().contains("saving"));
+
+        dispatch("yank-raw", &mut app, &cfg);
+        finish(&mut app);
+        assert_eq!(fs::read(copied).unwrap(), bytes);
+
+        dispatch("raw", &mut app, &cfg);
+        finish(&mut app);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !viewed.exists() {
+            assert!(Instant::now() < deadline, "source viewer did not open");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(fs::read(viewed).unwrap(), bytes);
+        assert_eq!(fs::read(source).unwrap(), bytes);
     }
 
     #[test]
