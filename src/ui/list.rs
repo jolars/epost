@@ -68,7 +68,7 @@ pub fn draw(f: &mut Frame, area: Rect, inbox: &mut InboxScreen) {
             .block(block);
             f.render_widget(widget, area);
         }
-        ScanState::Ready(rows) => {
+        ScanState::Ready(_) => {
             // Only the visible window is turned into `ListItem`s. Building one
             // per folder row every frame (render_row does date formatting,
             // unicode-width math, truncation, span allocs) was O(folder) per
@@ -78,12 +78,16 @@ pub fn draw(f: &mut Frame, area: Rect, inbox: &mut InboxScreen) {
             let row_width = (area.width.saturating_sub(2) as usize)
                 .saturating_sub(disp_w(LIST_HIGHLIGHT_SYMBOL));
             let now = ZonedDateTime::now();
-            let selected = selected_in.min(rows.len() - 1);
-            let offset = clamp_offset(initial_offset, selected, height, rows.len());
-            let end = (offset + height).min(rows.len());
-            let items: Vec<ListItem> = rows[offset..end]
-                .iter()
-                .map(|t| ListItem::new(render_row(t, row_width, &now)))
+            let len = inbox.list_len();
+            let selected = selected_in.min(len - 1);
+            let offset = clamp_offset(initial_offset, selected, height, len);
+            let end = (offset + height).min(len);
+            let items: Vec<ListItem> = (offset..end)
+                .filter_map(|i| {
+                    inbox.visible_threaded_row(i).map(|t| {
+                        ListItem::new(render_row(t, row_width, &now, inbox.collapsed_summary(i)))
+                    })
+                })
                 .collect();
             // Both fg and bg are set so the highlight uniformly overrides the
             // per-Span colors used in `render_row` (date=DarkGray, from=Cyan,
@@ -108,8 +112,8 @@ pub fn draw(f: &mut Frame, area: Rect, inbox: &mut InboxScreen) {
             state.select(Some(selected - offset));
             f.render_stateful_widget(widget, area, &mut state);
             new_offset = offset;
-            pane_scrollbar(f, area, selected, rows.len(), focused);
-            paint_list_visual(f, area, inbox, offset, selected, rows.len());
+            pane_scrollbar(f, area, selected, len, focused);
+            paint_list_visual(f, area, inbox, offset, selected, len);
         }
     }
 
@@ -334,7 +338,12 @@ fn render_search_row(
     ])
 }
 
-fn render_row(t: &ThreadedRow, width: usize, now: &ZonedDateTime) -> Line<'static> {
+fn render_row(
+    t: &ThreadedRow,
+    width: usize,
+    now: &ZonedDateTime,
+    folded: Option<(usize, usize)>,
+) -> Line<'static> {
     let MessageRow {
         date,
         from_addr,
@@ -346,10 +355,15 @@ fn render_row(t: &ThreadedRow, width: usize, now: &ZonedDateTime) -> Line<'stati
     let date_label = format_date(*date, now);
     let date_w = disp_w(&date_label);
     let indent = "  ".repeat(t.depth as usize);
-    let arrow = if t.depth > 0 { "↳ " } else { "" };
+    let arrow = match folded {
+        Some((count, 0)) => format!("▸ {count} "),
+        Some((count, unread)) => format!("▸ {count} ({unread} unread) "),
+        None if t.depth > 0 => "↳ ".into(),
+        None => String::new(),
+    };
     let from = from_addr.as_deref().unwrap_or("(unknown)");
     let subject_text = subject.as_deref().unwrap_or("(no subject)");
-    let unread = !flags.contains('S');
+    let unread = folded.map_or(!flags.contains('S'), |(_, unread)| unread > 0);
     let flagged = flags.contains('F');
     let trashed = flags.contains('T');
     let replied = flags.contains('R');
@@ -381,7 +395,9 @@ fn render_row(t: &ThreadedRow, width: usize, now: &ZonedDateTime) -> Line<'stati
     // Budget the subject from what's left after the date (plus a 2-cell gap)
     // is reserved on the right, so the date is always visible.
     let gap = 2;
-    let used = disp_w(&from_span) + flag_cells + disp_w(&indent) + disp_w(arrow);
+    let base_width = disp_w(&from_span) + flag_cells + disp_w(&indent);
+    let arrow = truncate_to(&arrow, width.saturating_sub(base_width + date_w + gap));
+    let used = base_width + disp_w(&arrow);
     let avail_subject = width.saturating_sub(used + date_w + gap);
     let subject_truncated = truncate_to(subject_text, avail_subject);
 
@@ -393,7 +409,7 @@ fn render_row(t: &ThreadedRow, width: usize, now: &ZonedDateTime) -> Line<'stati
         flag_span,
         replied_span,
         Span::raw(indent),
-        Span::styled(arrow.to_string(), Style::default().fg(Color::DarkGray)),
+        Span::styled(arrow, Style::default().fg(Color::DarkGray)),
         Span::styled(subject_truncated, subj_style),
         Span::raw(filler),
         Span::styled(date_label, Style::default().fg(Color::DarkGray)),
@@ -535,8 +551,13 @@ mod tests {
     fn wide_from_stays_inside_its_column() {
         let now = utc_now(1_779_796_800);
         let width = 80;
-        let ascii = render_row(&row("Bob Smith", "Hello there"), width, &now);
-        let cjk = render_row(&row("王小明王小明王小明王小明", "Hello there"), width, &now);
+        let ascii = render_row(&row("Bob Smith", "Hello there"), width, &now, None);
+        let cjk = render_row(
+            &row("王小明王小明王小明王小明", "Hello there"),
+            width,
+            &now,
+            None,
+        );
         // Both rows are the same total width...
         assert_eq!(line_cells(&ascii), line_cells(&cjk));
         assert!(line_cells(&cjk) <= width, "{}", line_cells(&cjk));
@@ -551,10 +572,24 @@ mod tests {
         let now = utc_now(1_779_796_800);
         let width = 60;
         let subject = "会議の議事録について確認をお願いします".repeat(3);
-        let line = render_row(&row("Bob", &subject), width, &now);
+        let line = render_row(&row("Bob", &subject), width, &now, None);
         assert!(line_cells(&line) <= width, "{}", line_cells(&line));
         let last = line.spans.last().unwrap().content.to_string();
         assert_eq!(last, format_date(1_779_796_800, &now));
+    }
+
+    #[test]
+    fn collapsed_row_shows_count_and_unread_even_when_root_is_seen() {
+        let now = utc_now(1_779_796_800);
+        let mut root = row("Bob", "Thread subject");
+        root.row.flags = "S".into();
+        let line = render_row(&root, 80, &now, Some((4, 2)));
+        assert_eq!(line.spans[4].content, "▸ 4 (2 unread) ");
+        assert!(line.spans[5].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(line_cells(&line), 80);
+        let read = render_row(&root, 80, &now, Some((4, 0)));
+        assert_eq!(read.spans[4].content, "▸ 4 ");
+        assert!(!read.spans[5].style.add_modifier.contains(Modifier::BOLD));
     }
 
     fn line_cells(line: &Line<'static>) -> usize {

@@ -432,24 +432,12 @@ pub fn trash_thread_selected(app: &mut App, cfg: &Config) {
     app.inbox_mut().list_visual = None;
     let (start, members) = {
         let inbox = app.inbox();
-        let threaded = inbox.threaded();
-        if threaded.is_empty() {
+        let Some(range) = inbox.selected_thread_range() else {
             app.status_error = Some("trash-thread: no message selected".into());
             return;
-        }
-        let sel = inbox.selected.min(threaded.len() - 1);
-        // Walk back to the thread root (first `depth == 0` at or before
-        // the selection); walk forward until the next root (exclusive).
-        let start = (0..=sel)
-            .rev()
-            .find(|&i| threaded[i].depth == 0)
-            .unwrap_or(0);
-        let end = threaded[start + 1..]
-            .iter()
-            .position(|t| t.depth == 0)
-            .map(|p| start + 1 + p)
-            .unwrap_or(threaded.len());
-        let members: Vec<MsgRef> = threaded[start..end]
+        };
+        let start = inbox.visible_index(range.start);
+        let members: Vec<MsgRef> = inbox.threaded()[range]
             .iter()
             .map(|t| MsgRef::of(&t.row))
             .collect();

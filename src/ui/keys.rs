@@ -4,7 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::Config;
 use crate::mail::{mailto, text};
-use crate::ui::app::{App, Mode, Pane, Screen};
+use crate::ui::app::{App, Mode, Pane, Screen, ThreadFold};
 use crate::ui::clipboard::{self, YankOutcome};
 use crate::ui::motion::{self, Motion, Region};
 use crate::ui::reader::{LaidOutBody, YankHighlight};
@@ -171,13 +171,31 @@ fn normal(app: &mut App, cfg: &Config, k: KeyEvent) {
             // Any other key falls through to the rest of Normal mode
             // (so e.g. `g` then `j` still moves selection).
         }
-        if k.code == KeyCode::Char('/') && !k.modifiers.intersects(KeyModifiers::CONTROL) {
-            app.enter_search_global(cfg);
-            return;
-        }
-        // `z`-prefix scroll positioning (`zz` / `zt` / `zb`), Reader focus.
+        // `z`-prefix scroll positioning in the reader, or thread folds in the list.
         if app.pending_z {
             app.pending_z = false;
+            if app.inbox().focus == Pane::List
+                && !k
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                app.pending_count = None;
+                let action = match k.code {
+                    KeyCode::Char('c') => ThreadFold::Close,
+                    KeyCode::Char('o') => ThreadFold::Open,
+                    KeyCode::Char('a') => ThreadFold::Toggle,
+                    KeyCode::Char('M') => ThreadFold::CloseAll,
+                    KeyCode::Char('R') => ThreadFold::OpenAll,
+                    _ => return,
+                };
+                if app.inbox().search.is_none() {
+                    app.inbox_mut().fold_thread(action);
+                } else {
+                    app.status_error =
+                        Some("thread folds are unavailable in search results".into());
+                }
+                return;
+            }
             if app.inbox().focus == Pane::Reader {
                 use crate::ui::app::ViewportPos;
                 match k.code {
@@ -197,6 +215,10 @@ fn normal(app: &mut App, cfg: &Config, k: KeyEvent) {
                 }
             }
         }
+        if k.code == KeyCode::Char('/') && !k.modifiers.intersects(KeyModifiers::CONTROL) {
+            app.enter_search_global(cfg);
+            return;
+        }
         // Count prefix: digits accumulate into `pending_count`, consumed by
         // the next motion. `0` is the line-start motion unless a count is
         // already in progress. Only meaningful when not modified.
@@ -214,8 +236,10 @@ fn normal(app: &mut App, cfg: &Config, k: KeyEvent) {
             }
         }
         if k.code == KeyCode::Char('z')
-            && !k.modifiers.intersects(KeyModifiers::CONTROL)
-            && app.inbox().focus == Pane::Reader
+            && !k
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && matches!(app.inbox().focus, Pane::Reader | Pane::List)
         {
             app.pending_z = true;
             return;

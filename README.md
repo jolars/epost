@@ -181,6 +181,22 @@ fuzzy-filter the current directory. The same drop-down appears while typing
 Directory reads and fuzzy matching run in the background. Files are read when
 you send the message, so you can still edit an attachment after adding it.
 
+## Thread folding
+
+In the message list, use these Vim-style keys:
+
+- `zc` collapses the selected message's thread.
+- `zo` expands it.
+- `za` toggles it.
+- `zM` collapses all threads in the current folder.
+- `zR` expands all threads in the current folder.
+
+A collapsed thread shows its root, message count, and unread count. Navigation
+and visual selections use visible rows. `D` still trashes the entire thread,
+including hidden replies. Other message actions operate on the selected visible
+message or range. Folding is remembered during the session, and search results
+remain flat.
+
 ## Message source
 
 Select a message in the message list or search results and use these commands:

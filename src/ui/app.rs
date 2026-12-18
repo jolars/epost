@@ -124,7 +124,7 @@ pub enum ScanState {
 /// cross-folder moves, and their undo all target the full triple so an
 /// action can never land on a same-msgid copy in a different account or
 /// folder (which previously relocated mail into the wrong account).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MsgRef {
     pub msgid: String,
     pub account: String,
@@ -392,6 +392,15 @@ pub struct PendingSend {
     pub compose: Box<ComposeScreen>,
 }
 
+#[derive(Clone, Copy)]
+pub enum ThreadFold {
+    Close,
+    Open,
+    Toggle,
+    CloseAll,
+    OpenAll,
+}
+
 /// Per-screen state for the maildir reader: pane visibility/focus, scan
 /// worker channel + parsed rows, current selection, parsed body cache,
 /// decoded inline images. Everything that used to live on `App` and
@@ -476,6 +485,11 @@ pub struct InboxScreen {
     /// both are reader-pane transients keyed by the same coord space.
     pub yank_highlight: Option<crate::ui::reader::YankHighlight>,
     pub scan: ScanState,
+    /// Fold state is keyed by the root message's identity, across scope switches.
+    collapsed_threads: HashSet<MsgRef>,
+    /// Maps visible list positions to the full threaded rows. None means all
+    /// rows are visible, keeping the expanded-list path allocation-free.
+    visible_rows: Option<Vec<usize>>,
     pub selected: usize,
     /// Anchor row for a list-pane multi-select ("visual line" over the
     /// message list). `Some` while the user is building a selection with
@@ -1905,6 +1919,8 @@ impl InboxScreen {
             mouse_drag_anchor: None,
             yank_highlight: None,
             scan,
+            collapsed_threads: HashSet::new(),
+            visible_rows: None,
             selected: 0,
             list_visual: None,
             list_offset: 0,
@@ -2560,22 +2576,7 @@ impl InboxScreen {
         snapshot.folder = target_folder.to_string();
         snapshot.path = new_path.to_path_buf();
 
-        // Drop from scan (if there). When the row was the active list
-        // selection (no search), clamp selected against the new len.
-        let mut scan_had_row = false;
-        if let ScanState::Ready(rows) = &mut self.scan
-            && let Some(i) = rows.iter().position(|t| source.matches(&t.row))
-        {
-            rows.remove(i);
-            scan_had_row = true;
-            if self.search.is_none() {
-                if rows.is_empty() {
-                    self.selected = 0;
-                } else if self.selected >= rows.len() {
-                    self.selected = rows.len() - 1;
-                }
-            }
-        }
+        self.remove_scan_row(source);
         // Drop from search (if active). Reclamps `selected` against the
         // new results length.
         if let Some(s) = self.search.as_mut() {
@@ -2588,7 +2589,6 @@ impl InboxScreen {
         }
         // Stats are unconditional — the move actually shifted counts on
         // disk regardless of which in-memory view held the row.
-        let _ = scan_had_row;
         adjust_total(&mut self.folder_stats, &account, &src_folder, -1);
         adjust_total(&mut self.folder_stats, &account, target_folder, 1);
         if was_unread {
@@ -2601,6 +2601,34 @@ impl InboxScreen {
         // leave the message indexed in both folders.
         if let Err(e) = move_in_index(cache_path, source, &snapshot) {
             *status_error = Some(format!("index mirror failed: {e:#}"));
+        }
+    }
+
+    fn remove_scan_row(&mut self, target: &MsgRef) {
+        let selected = self.full_index(self.selected.min(self.visible_len().saturating_sub(1)));
+        let ScanState::Ready(rows) = &mut self.scan else {
+            return;
+        };
+        let Some(i) = rows.iter().position(|t| target.matches(&t.row)) else {
+            return;
+        };
+        let depth = rows.remove(i).depth;
+        // Promote the removed message's descendants one level. In particular,
+        // removing a root must not leave its replies attached to the preceding
+        // unrelated thread while waiting for the next scan.
+        for child in &mut rows[i..] {
+            if child.depth <= depth {
+                break;
+            }
+            child.depth -= 1;
+        }
+        self.refresh_visible_rows();
+        if self.search.is_none() {
+            self.selected = if selected == i {
+                self.selected.min(self.list_len().saturating_sub(1))
+            } else {
+                self.visible_index(selected - usize::from(i < selected))
+            };
         }
     }
 
@@ -2675,21 +2703,7 @@ impl InboxScreen {
         snap.folder = src_folder.to_string();
         snap.path = new_path.to_path_buf();
 
-        // Drop from scan if the row happens to be in view (uncommon —
-        // the forward move already dropped it — but defend against the
-        // case where a rescan re-surfaced it under the dst label).
-        if let ScanState::Ready(rows) = &mut self.scan
-            && let Some(i) = rows.iter().position(|t| from.matches(&t.row))
-        {
-            rows.remove(i);
-            if self.search.is_none() {
-                if rows.is_empty() {
-                    self.selected = 0;
-                } else if self.selected >= rows.len() {
-                    self.selected = rows.len() - 1;
-                }
-            }
-        }
+        self.remove_scan_row(&from);
         if let Some(s) = self.search.as_mut() {
             s.drop_msg(&from);
             if s.results.is_empty() {
@@ -2867,13 +2881,144 @@ impl InboxScreen {
     /// `search.is_none()`. Most callers want
     /// [`InboxScreen::selected_message_row`] (search-aware).
     pub fn selected_row(&self) -> Option<&ThreadedRow> {
-        match &self.scan {
-            ScanState::Ready(rows) if !rows.is_empty() => {
-                let i = self.selected.min(rows.len() - 1);
-                rows.get(i)
-            }
-            _ => None,
+        let selected = self.selected.min(self.visible_len().saturating_sub(1));
+        self.visible_threaded_row(selected)
+    }
+
+    fn visible_len(&self) -> usize {
+        self.visible_rows
+            .as_ref()
+            .map_or_else(|| self.threaded().len(), Vec::len)
+    }
+
+    fn full_index(&self, visible: usize) -> usize {
+        self.visible_rows.as_ref().map_or(visible, |rows| {
+            rows.get(visible).copied().unwrap_or(self.threaded().len())
+        })
+    }
+
+    pub fn visible_threaded_row(&self, visible: usize) -> Option<&ThreadedRow> {
+        self.threaded().get(self.full_index(visible))
+    }
+
+    /// Hidden replies map to their visible root.
+    pub fn visible_index(&self, full: usize) -> usize {
+        self.visible_rows.as_ref().map_or(full, |rows| {
+            rows.binary_search(&full)
+                .unwrap_or_else(|i| i.saturating_sub(1))
+        })
+    }
+
+    fn visible_position(&self, target: &MsgRef) -> Option<usize> {
+        self.threaded()
+            .iter()
+            .position(|t| target.matches(&t.row))
+            .map(|i| self.visible_index(i))
+    }
+
+    fn thread_range(&self, index: usize) -> Option<std::ops::Range<usize>> {
+        let rows = self.threaded();
+        if index >= rows.len() {
+            return None;
         }
+        let start = (0..=index).rev().find(|&i| rows[i].depth == 0).unwrap_or(0);
+        let end = rows[start + 1..]
+            .iter()
+            .position(|t| t.depth == 0)
+            .map_or(rows.len(), |i| start + 1 + i);
+        Some(start..end)
+    }
+
+    pub fn selected_thread_range(&self) -> Option<std::ops::Range<usize>> {
+        self.thread_range(self.full_index(self.selected.min(self.visible_len().saturating_sub(1))))
+    }
+
+    /// A collapsed row represents the underlying contiguous thread. Read
+    /// unread flags from the original rows so local flag changes stay live.
+    pub fn collapsed_summary(&self, visible: usize) -> Option<(usize, usize)> {
+        let start = self.full_index(visible);
+        let end = self.full_index(visible + 1);
+        if end <= start + 1 {
+            return None;
+        }
+        let unread = self.threaded()[start..end]
+            .iter()
+            .filter(|t| !t.row.flags.contains('S'))
+            .count();
+        Some((end - start, unread))
+    }
+
+    fn refresh_visible_rows(&mut self) {
+        if self.collapsed_threads.is_empty() {
+            self.visible_rows = None;
+            return;
+        }
+        let rows = self.threaded();
+        let mut visible = Vec::with_capacity(rows.len());
+        let mut hide_replies = false;
+        for (i, row) in rows.iter().enumerate() {
+            if row.depth == 0 {
+                hide_replies = rows.get(i + 1).is_some_and(|next| next.depth > 0)
+                    && self.collapsed_threads.contains(&MsgRef::of(&row.row));
+                visible.push(i);
+            } else if !hide_replies {
+                visible.push(i);
+            }
+        }
+        self.visible_rows = (visible.len() != rows.len()).then_some(visible);
+    }
+
+    pub fn fold_thread(&mut self, action: ThreadFold) {
+        if self.search.is_some() {
+            return;
+        }
+        let Some(range) = self.selected_thread_range() else {
+            return;
+        };
+        let selected = self.full_index(self.selected.min(self.visible_len().saturating_sub(1)));
+        match action {
+            ThreadFold::CloseAll | ThreadFold::OpenAll => {
+                let rows = self.threaded();
+                let roots: Vec<_> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, row)| {
+                        row.depth == 0
+                            && (matches!(action, ThreadFold::OpenAll)
+                                || rows.get(i + 1).is_some_and(|next| next.depth > 0))
+                    })
+                    .map(|(_, row)| MsgRef::of(&row.row))
+                    .collect();
+                for root in roots {
+                    if matches!(action, ThreadFold::CloseAll) {
+                        self.collapsed_threads.insert(root);
+                    } else {
+                        self.collapsed_threads.remove(&root);
+                    }
+                }
+            }
+            _ if range.len() > 1 => {
+                let root = MsgRef::of(&self.threaded()[range.start].row);
+                match action {
+                    ThreadFold::Close => {
+                        self.collapsed_threads.insert(root);
+                    }
+                    ThreadFold::Open => {
+                        self.collapsed_threads.remove(&root);
+                    }
+                    ThreadFold::Toggle => {
+                        if !self.collapsed_threads.remove(&root) {
+                            self.collapsed_threads.insert(root);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => return,
+        }
+        self.refresh_visible_rows();
+        self.selected = self.visible_index(selected);
+        self.list_visual = None;
     }
 
     /// Search-aware selected row. Returns the search-result row when
@@ -2902,7 +3047,7 @@ impl InboxScreen {
         if let Some(s) = self.search.as_ref() {
             return s.results.len();
         }
-        self.threaded().len()
+        self.visible_len()
     }
 
     /// Switch the list pane to render `(account, folder)`. Re-reads the
@@ -2940,6 +3085,7 @@ impl InboxScreen {
         // Placeholder until the worker reports — same as startup. Keeps
         // the user from acting on the previous scope's rows mid-switch.
         self.scan = ScanState::Scanning;
+        self.visible_rows = None;
         self.selected = 0;
         self.list_offset = 0;
         self.list_visual = None;
@@ -2993,6 +3139,7 @@ impl InboxScreen {
                 match outcome.result {
                     Ok(threads) => {
                         self.scan = ScanState::Ready(threads);
+                        self.refresh_visible_rows();
                         self.selected = 0;
                         self.list_offset = 0;
                         self.body_changed_this_tick = true;
@@ -3000,6 +3147,7 @@ impl InboxScreen {
                     Err(msg) => {
                         *status_error = Some(format!("switch scope: {msg}"));
                         self.scan = ScanState::Failed(msg);
+                        self.visible_rows = None;
                     }
                 }
             }
@@ -3010,6 +3158,7 @@ impl InboxScreen {
                 // the active worker dying.
                 self.switch_rx = None;
                 self.scan = ScanState::Failed("switch worker died before reporting".into());
+                self.visible_rows = None;
             }
         }
     }
@@ -3051,6 +3200,7 @@ impl InboxScreen {
             match rx.try_recv() {
                 Ok(Ok(data)) => {
                     self.scan = ScanState::Ready(data.threads);
+                    self.refresh_visible_rows();
                     self.folder_stats = data.groups;
                     self.selected = 0;
                     self.scan_rx = None;
@@ -3068,11 +3218,13 @@ impl InboxScreen {
                 }
                 Ok(Err(msg)) => {
                     self.scan = ScanState::Failed(msg);
+                    self.visible_rows = None;
                     self.scan_rx = None;
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.scan = ScanState::Failed("scan worker died before reporting".into());
+                    self.visible_rows = None;
                     self.scan_rx = None;
                 }
             }
@@ -3143,16 +3295,7 @@ impl InboxScreen {
                 return;
             }
         };
-        let old_msgid = self.selected_msgid();
-        self.scan = ScanState::Ready(build_threads(rows));
-        self.selected = match old_msgid {
-            Some(mid) => self
-                .threaded()
-                .iter()
-                .position(|r| r.row.msgid == mid)
-                .unwrap_or(0),
-            None => 0,
-        };
+        self.replace_threaded_rows(build_threads(rows));
     }
 
     pub fn poll_watch(
@@ -3271,15 +3414,26 @@ impl InboxScreen {
             "apply_rescan: view touched by {dirty:?}; refreshing list ({} rows)",
             data.threads.len()
         );
-        let old_ref = self.selected_message_row().map(MsgRef::of);
-        self.scan = ScanState::Ready(data.threads);
-        self.selected = match (old_ref, &self.scan) {
-            (Some(target), ScanState::Ready(rows)) => rows
-                .iter()
-                .position(|r| target.matches(&r.row))
-                .unwrap_or(0),
-            _ => 0,
-        };
+        self.replace_threaded_rows(data.threads);
+    }
+
+    fn replace_threaded_rows(&mut self, rows: Vec<ThreadedRow>) {
+        let old_ref = self.selected_row().map(|t| MsgRef::of(&t.row));
+        let old_anchor = self
+            .list_visual
+            .and_then(|i| self.visible_threaded_row(i))
+            .map(|t| MsgRef::of(&t.row));
+        self.scan = ScanState::Ready(rows);
+        self.refresh_visible_rows();
+        if self.search.is_none() {
+            self.selected = old_ref
+                .as_ref()
+                .and_then(|target| self.visible_position(target))
+                .unwrap_or(0);
+            self.list_visual = old_anchor
+                .as_ref()
+                .and_then(|target| self.visible_position(target));
+        }
     }
 
     pub fn cycle_focus(&mut self, forward: bool) {
@@ -3443,7 +3597,7 @@ impl InboxScreen {
             && let ScanState::Ready(rows) = &self.scan
             && let Some(i) = rows.iter().position(|t| t.row.msgid == prior)
         {
-            self.selected = i;
+            self.selected = self.visible_index(i);
         }
     }
 
@@ -3525,7 +3679,7 @@ impl InboxScreen {
         if let Some(s) = self.search.as_ref() {
             return s.selected_row(i);
         }
-        self.threaded().get(i).map(|t| &t.row)
+        self.visible_threaded_row(i).map(|t| &t.row)
     }
 }
 
@@ -4103,6 +4257,72 @@ mod focus_nav_tests {
         inbox.reader_cursor_line = 3;
         inbox.page_cursor(false, true);
         assert_eq!(inbox.reader_cursor_line, 0);
+    }
+
+    #[test]
+    fn thread_fold_keys_project_visible_rows_and_keep_selection_on_rescan() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let cfg = Config::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(&cfg, tmp.path().join("index.sqlite"), None, None);
+        let row = |id: &str, depth, seen| ThreadedRow {
+            depth,
+            row: MessageRow {
+                msgid: id.into(),
+                account: "dev".into(),
+                folder: "INBOX".into(),
+                path: PathBuf::from(id),
+                date: 0,
+                from_addr: None,
+                subject: Some(id.into()),
+                in_reply: None,
+                refs: vec![],
+                flags: if seen { "S".into() } else { String::new() },
+            },
+        };
+        let rows = vec![
+            row("a", 0, true),
+            row("a1", 1, false),
+            row("a2", 2, true),
+            row("b", 0, true),
+            row("b1", 1, false),
+            row("c", 0, true),
+        ];
+        app.inbox_mut().scan = ScanState::Ready(rows.clone());
+        app.inbox_mut().focus = Pane::List;
+        let keys = |app: &mut App, keys: &str| {
+            for key in keys.chars() {
+                crate::ui::keys::handle(
+                    app,
+                    &cfg,
+                    KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+                );
+            }
+        };
+        keys(&mut app, "jzc");
+        assert_eq!(app.inbox().selected_msgid().as_deref(), Some("a"));
+        assert_eq!(app.inbox().list_len(), 4);
+        assert_eq!(app.inbox().collapsed_summary(0), Some((3, 1)));
+        assert_eq!(app.inbox().row_at(1).unwrap().msgid, "b");
+        keys(&mut app, "jzM");
+        assert_eq!(app.inbox().list_len(), 3);
+        assert_eq!(app.inbox().selected_msgid().as_deref(), Some("b"));
+        assert_eq!(app.inbox().selected_thread_range(), Some(3..5));
+        keys(&mut app, "zo");
+        assert_eq!(app.inbox().list_len(), 4);
+        keys(&mut app, "za");
+        assert_eq!(app.inbox().list_len(), 3);
+
+        let mut refreshed = rows;
+        refreshed.insert(0, row("new", 0, true));
+        refreshed.insert(4, row("a3", 1, false));
+        app.inbox_mut().replace_threaded_rows(refreshed);
+        assert_eq!(app.inbox().selected_msgid().as_deref(), Some("b"));
+        assert_eq!(app.inbox().list_len(), 4);
+        assert_eq!(app.inbox().collapsed_summary(1), Some((4, 2)));
+        keys(&mut app, "zR");
+        assert_eq!(app.inbox().list_len(), 8);
+        assert_eq!(app.inbox().selected_msgid().as_deref(), Some("b"));
     }
 
     #[test]
@@ -5883,6 +6103,40 @@ mod undo_integration_tests {
             }
             other => panic!("expected Batch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn trash_selected_folded_thread_keeps_other_folded_thread() {
+        let tmp = TempDir::new().unwrap();
+        drop_thread_msg(&tmp, "a:2,S", "a", None, "Thu, 28 May 2026 12:00:00 +0000");
+        drop_thread_msg(
+            &tmp,
+            "a1:2,S",
+            "a1",
+            Some("a"),
+            "Thu, 28 May 2026 12:01:00 +0000",
+        );
+        drop_thread_msg(&tmp, "b:2,S", "b", None, "Thu, 28 May 2026 12:02:00 +0000");
+        drop_thread_msg(
+            &tmp,
+            "b1:2,S",
+            "b1",
+            Some("b"),
+            "Thu, 28 May 2026 12:03:00 +0000",
+        );
+        let cfg = account_with_folders(&tmp, None, Some("Trash"));
+        let mut app = App::new(&cfg, tmp.path().join("index.sqlite"), None, None);
+        drain_scan(&mut app, &cfg);
+        app.inbox_mut().fold_thread(ThreadFold::CloseAll);
+        assert_eq!(app.inbox().list_len(), 2);
+        app.inbox_mut().select_next();
+        assert_eq!(app.inbox().selected_msgid().as_deref(), Some("a"));
+        cmdline::trash_thread_selected(&mut app, &cfg);
+        assert_eq!(app.inbox().threaded().len(), 2);
+        assert_eq!(app.inbox().list_len(), 1);
+        assert_eq!(app.inbox().selected_msgid().as_deref(), Some("b"));
+        assert_eq!(app.inbox().collapsed_summary(0), Some((2, 0)));
+        assert_eq!(app.undo_stack.undo_len(), 1);
     }
 
     #[test]
