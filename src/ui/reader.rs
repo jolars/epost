@@ -771,7 +771,7 @@ pub fn draw(
     // Body changed since last frame — clear any rects we drew images
     // into so kitty / iTerm2 placements from the previous message don't
     // ghost over the new content.
-    if inbox.body_changed_this_tick {
+    if inbox.body_changed_this_tick || mode == Mode::Search {
         for rect in std::mem::take(&mut inbox.last_image_rects) {
             f.render_widget(Clear, rect);
         }
@@ -995,7 +995,7 @@ pub fn draw(
             );
         }
         let mut drawn: Vec<Rect> = Vec::new();
-        for slot in &laid.images {
+        for slot in laid.images.iter().filter(|_| mode != Mode::Search) {
             let Some(resolved) = inbox.resolved_image(&slot.key) else {
                 continue;
             };
@@ -1298,18 +1298,24 @@ fn render_headers(inbox: &InboxScreen, width: u16) -> Vec<Line<'static>> {
     let Some(row) = inbox.selected_message_row() else {
         return Vec::new();
     };
+    message_headers(row, inbox.parsed.as_deref(), width)
+}
+
+pub fn message_headers(
+    row: &crate::store::index::MessageRow,
+    parsed: Option<&ParsedBody>,
+    width: u16,
+) -> Vec<Line<'static>> {
     let mut out = Vec::with_capacity(7);
     out.push(header_line(
         "From",
         row.from_addr.as_deref().unwrap_or("(unknown)"),
     ));
-    let to = inbox
-        .parsed
-        .as_ref()
+    let to = parsed
         .map(|parsed| parsed.to.join(", "))
         .unwrap_or_default();
     out.push(header_line("To", &to));
-    if let Some(parsed) = &inbox.parsed {
+    if let Some(parsed) = parsed {
         if !parsed.cc.is_empty() {
             out.push(header_line("Cc", &parsed.cc.join(", ")));
         }

@@ -36,7 +36,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
             Span::raw(app.link_pick_buf.clone()),
             Span::styled("_", Style::default().fg(Color::Yellow)),
         ]),
-        Mode::Search => search_line(app),
+        Mode::Search => Line::styled(" -- SEARCH -- ", Style::default().fg(Color::DarkGray)),
         _ => {
             if let Some(err) = &app.status_error {
                 Line::from(Span::styled(
@@ -95,35 +95,6 @@ fn mode_label(mode: Mode) -> &'static str {
         // selection rendering, not the modeline, to tell them apart.
         Mode::Visual => "-- VISUAL --",
     }
-}
-
-/// `:`-style strip for the active search: `/needle_  (12)` (global) or
-/// `g/needle_  (12)` (local). Result count is the live match count
-/// after the matcher ran on the last keystroke.
-fn search_line(app: &App) -> Line<'static> {
-    let Some(Screen::Inbox(inbox)) = app.screens.first() else {
-        return Line::from(Span::raw(""));
-    };
-    let Some(s) = inbox.search.as_ref() else {
-        return Line::from(Span::raw(""));
-    };
-    // `/` is the global default; `g/` narrows to the current folder.
-    let prefix = if s.kind.is_global() { "/" } else { "g/" };
-    let buf = s.query.as_str();
-    let (before, after) = buf.split_at(s.query.cursor());
-    let count = format!("  ({})", s.results.len());
-    Line::from(vec![
-        Span::styled(prefix, Style::default().fg(Color::Yellow)),
-        Span::raw(before.to_string()),
-        Span::styled(
-            "_",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::SLOW_BLINK),
-        ),
-        Span::raw(after.to_string()),
-        Span::styled(count, Style::default().fg(Color::DarkGray)),
-    ])
 }
 
 /// Parse a command-line input (without the leading `:`) and execute it

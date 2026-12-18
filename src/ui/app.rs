@@ -26,7 +26,8 @@ use crate::ui::compose::{ComposeField, ComposeScreen};
 use crate::ui::events::AppEvent;
 use crate::ui::images::{self, ImageKey, ResolvedImage};
 use crate::ui::motion::MotionTarget;
-use crate::ui::search::SearchState;
+use crate::ui::search::{SearchKind, SearchState};
+use crate::ui::search_picker::SearchPicker;
 use crate::ui::text_input::TextInput;
 use crate::ui::{cmdline, compose, folders, list, reader, tabs};
 
@@ -40,8 +41,8 @@ pub enum Pane {
 /// Modal layer. `Normal` is the ambient navigation mode — keys are routed
 /// by pane focus (List vs Reader), not by a separate Reader sub-mode.
 /// `Command`, `LinkPick`, and `Search` exist because they capture text /
-/// digit input. `Search`'s local-vs-global flavour lives on
-/// `InboxScreen.search.kind` so the mode enum stays `Copy`.
+/// digit input. The search picker owns its local or global scope, so the
+/// mode enum stays `Copy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
@@ -624,12 +625,14 @@ pub struct InboxScreen {
     /// watcher failed to start (commonly `fs.inotify.max_user_watches`
     /// exhausted). `None` once consumed by `App::new`.
     pub watcher_warning: Option<String>,
-    /// Active `/` or `g/` search. While `Some`, the list pane renders
+    /// Committed `/` or `g/` search. While `Some`, the list pane renders
     /// `search.results` (flat, no threading) instead of `scan.threads`,
     /// and the selection / flag / move ops operate against the search
     /// row. `None` is the ambient inbox view. Boxed so the heavy
     /// haystack doesn't bloat `Screen::Inbox` (clippy `large_enum_variant`).
     pub search: Option<Box<SearchState>>,
+    /// Modal search has independent query, selection and preview state.
+    pub search_picker: Option<Box<SearchPicker>>,
 }
 
 impl App {
@@ -710,6 +713,9 @@ impl App {
 
     /// Push a new compose tab, mark it active, return its index.
     pub fn open_compose(&mut self, screen: ComposeScreen) -> usize {
+        if self.mode == Mode::Search {
+            self.exit_search_cancel();
+        }
         crate::ui::paste::cancel_read(self);
         crate::ui::paste::clear_prefixes(self);
         self.screens.push(Screen::Compose(Box::new(screen)));
@@ -1630,66 +1636,75 @@ impl App {
         self.inbox_mut().cycle_focus(forward);
     }
 
-    /// Enter `g/` (local) search: snapshot the current scope's rows from
-    /// the index, install a fresh `SearchState`, switch focus to List,
-    /// flip `Mode::Search`. Failure to open the index surfaces in the
-    /// cmdline status row and leaves search inactive.
+    /// Open a local message picker without changing the underlying selection.
     pub fn enter_search_local(&mut self) {
-        let Self {
-            screens,
-            cache_path,
-            status_error,
-            mode,
-            ..
-        } = self;
-        let Some(Screen::Inbox(inbox)) = screens.get_mut(0) else {
-            unreachable!("inbox is pinned at index 0")
+        let inbox = self.inbox();
+        let kind = SearchKind::Local {
+            account: inbox.current_account.clone(),
+            folder: inbox.current_folder.clone(),
         };
-        if inbox.enter_search_local(cache_path, status_error) {
-            *mode = Mode::Search;
-        }
+        self.open_search_picker(kind);
     }
 
-    /// Enter `/` (global) search using `[search].global_folders`
-    /// (or every folder when the list is empty/unset), filtered to the
-    /// currently-selected account scope. This is the default broad search;
-    /// `g/` narrows to the current folder.
+    /// Open the global picker within the configured account and folder scope.
     pub fn enter_search_global(&mut self, cfg: &Config) {
-        let Self {
-            screens,
-            cache_path,
-            status_error,
-            mode,
-            ..
-        } = self;
-        let Some(Screen::Inbox(inbox)) = screens.get_mut(0) else {
-            unreachable!("inbox is pinned at index 0")
+        let kind = SearchKind::Global {
+            account: self.inbox().current_account.clone(),
+            folders: cfg.search.global_folders.clone(),
         };
-        if inbox.enter_search_global(&cfg.search.global_folders, cache_path, status_error) {
-            *mode = Mode::Search;
+        self.open_search_picker(kind);
+    }
+
+    fn open_search_picker(&mut self, kind: SearchKind) {
+        let picker = SearchPicker::new(
+            kind,
+            self.cache_path.clone(),
+            self.inbox().selected_msgid(),
+            self.event_tx.clone(),
+        );
+        self.inbox_mut().search_picker = Some(Box::new(picker));
+        self.mode = Mode::Search;
+    }
+
+    pub fn poll_search_picker(&mut self) {
+        if self
+            .inbox_mut()
+            .search_picker
+            .as_mut()
+            .is_some_and(|picker| picker.poll())
+        {
+            self.exit_search_commit();
         }
     }
 
-    /// Exit search via `Esc`: drop results, restore the cursor to the
-    /// pre-search msgid when possible, return to Normal.
+    /// Esc dismisses the modal picker, leaving the previous view intact.
     pub fn exit_search_cancel(&mut self) {
-        self.inbox_mut().exit_search_cancel();
+        self.inbox_mut().search_picker = None;
         self.mode = Mode::Normal;
     }
 
-    /// Exit search via `Enter`: keep results active in the list pane,
-    /// return to Normal, and focus the Reader pane when visible so a
-    /// single Enter takes the user from search field straight into the
-    /// message body (vs. committing here and requiring a second Enter
-    /// for the List→Reader focus shift). When the reader is hidden,
-    /// focus stays on List. `Esc` from Reader → List → clears search,
-    /// matching the rest of the keymap.
+    /// Enter opens the chosen result in the main reader and retains the
+    /// matched list for subsequent navigation and mail actions.
     pub fn exit_search_commit(&mut self) {
-        self.mode = Mode::Normal;
         let inbox = self.inbox_mut();
-        if inbox.reader_visible {
-            inbox.focus = Pane::Reader;
-        }
+        let Some((state, selected)) = inbox
+            .search_picker
+            .as_mut()
+            .and_then(|picker| picker.accept())
+        else {
+            return;
+        };
+        inbox.search_picker = None;
+        inbox.search = Some(Box::new(state));
+        inbox.selected = selected;
+        inbox.list_offset = 0;
+        inbox.list_visual = None;
+        inbox.focus = if inbox.reader_visible {
+            Pane::Reader
+        } else {
+            Pane::List
+        };
+        self.mode = Mode::Normal;
     }
 
     /// Drop active search (post-commit Esc, or any sidebar scope change).
@@ -1951,6 +1966,7 @@ impl InboxScreen {
             rescan_kick_epoch: 0,
             watcher_warning,
             search: None,
+            search_picker: None,
         }
     }
 
@@ -3501,90 +3517,6 @@ impl InboxScreen {
         }
     }
 
-    /// Snapshot rows for the current `(account, folder)` and install a
-    /// fresh local `SearchState`. Returns `true` on success; `false`
-    /// when the index couldn't be opened (status_error already set).
-    pub fn enter_search_local(
-        &mut self,
-        cache_path: &Path,
-        status_error: &mut Option<String>,
-    ) -> bool {
-        let idx = match Index::open(cache_path) {
-            Ok(i) => i,
-            Err(e) => {
-                *status_error = Some(format!("search: open index: {e:#}"));
-                return false;
-            }
-        };
-        let folder = self.current_folder.clone();
-        let rows = match idx.list_scope(
-            self.current_account.as_deref(),
-            Some(std::slice::from_ref(&folder)),
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                *status_error = Some(format!("search: list scope: {e:#}"));
-                return false;
-            }
-        };
-        let prior = self.selected_msgid();
-        self.search = Some(Box::new(SearchState::new(
-            crate::ui::search::SearchKind::Local {
-                account: self.current_account.clone(),
-                folder,
-            },
-            rows,
-            prior,
-        )));
-        self.selected = 0;
-        self.list_visual = None;
-        self.focus = Pane::List;
-        true
-    }
-
-    /// Snapshot rows for the global-search scope and install a fresh
-    /// global `SearchState`. `priority_folders` is `[search].global_folders`;
-    /// empty means "every folder, score-only ranking."
-    pub fn enter_search_global(
-        &mut self,
-        priority_folders: &[String],
-        cache_path: &Path,
-        status_error: &mut Option<String>,
-    ) -> bool {
-        let idx = match Index::open(cache_path) {
-            Ok(i) => i,
-            Err(e) => {
-                *status_error = Some(format!("search: open index: {e:#}"));
-                return false;
-            }
-        };
-        let folders_filter: Option<&[String]> = if priority_folders.is_empty() {
-            None
-        } else {
-            Some(priority_folders)
-        };
-        let rows = match idx.list_scope(self.current_account.as_deref(), folders_filter) {
-            Ok(r) => r,
-            Err(e) => {
-                *status_error = Some(format!("search: list scope: {e:#}"));
-                return false;
-            }
-        };
-        let prior = self.selected_msgid();
-        self.search = Some(Box::new(SearchState::new(
-            crate::ui::search::SearchKind::Global {
-                account: self.current_account.clone(),
-                folders: priority_folders.to_vec(),
-            },
-            rows,
-            prior,
-        )));
-        self.selected = 0;
-        self.list_visual = None;
-        self.focus = Pane::List;
-        true
-    }
-
     /// Drop the active search and restore the cursor to the pre-search
     /// msgid when possible. No-op when search is inactive.
     pub fn exit_search_cancel(&mut self) {
@@ -3601,14 +3533,9 @@ impl InboxScreen {
         }
     }
 
-    /// Drop the active search without restoring prior selection — used
-    /// when the user explicitly returns to the inbox view via `Esc` in
-    /// Normal mode after committing a search.
+    /// Return from committed search results to the prior message when possible.
     pub fn clear_search(&mut self) {
-        if self.search.take().is_some() {
-            self.selected = 0;
-        }
-        self.list_visual = None;
+        self.exit_search_cancel();
     }
 
     pub fn select_next(&mut self) {
@@ -3889,6 +3816,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         None => {}
     }
     cmdline::draw(f, bottom, app);
+    if app.active == 0
+        && app.mode == Mode::Search
+        && let Some(picker) = app.inbox_mut().search_picker.as_mut()
+    {
+        crate::ui::search_picker::draw(f, body, picker);
+    }
 }
 
 fn split_body(body: Rect, sidebar: bool) -> (Option<Rect>, Rect) {

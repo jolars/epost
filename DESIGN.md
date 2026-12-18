@@ -383,9 +383,15 @@ regions plus a single-row status/cmdline at the bottom:
 - **Reader:** Block-IR rendered into cells; inline images draw on top via
   ratatui-image's stateful protocol (kitty/iTerm/sixel/halfblocks). Toggleable
   --- hiding the list expands the reader vertically.
-- **Cmdline / status:** single row. `:` enters Command mode, `/` enters Search.
-  Otherwise displays transient status (sync result, error from compose,
-  "loading inline image", etc.).
+- **Cmdline / status:** single row. `:` enters Command mode. Otherwise
+  displays transient status (sync result, error from compose, etc.).
+- **Search picker:** `/` opens a modal popup across the configured search
+  folders and `g/` searches only the current folder. Results are beside the
+  preview in wide terminals and above it in narrow terminals. Matching and
+  preview parsing run on workers. Previewing a result does not mark it seen.
+  Escape dismisses the picker, preserving the underlying view. Enter opens
+  the selected result and leaves the matched list available for navigation
+  and message actions.
 
 ### Pane focus
 

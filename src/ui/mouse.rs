@@ -28,11 +28,17 @@ pub fn handle(app: &mut App, cfg: &Config, ev: MouseEvent) {
     if !matches!(app.screens.get(app.active), Some(Screen::Inbox(_))) {
         return;
     }
+    if app.mode == Mode::Search {
+        if let Some(picker) = app.inbox_mut().search_picker.as_mut() {
+            picker.mouse(ev);
+        }
+        return;
+    }
     // Suppress mouse during text-capturing modes so a stray click
     // doesn't yank focus mid-search / mid-command.
     if matches!(
         app.mode,
-        Mode::Command | Mode::LinkPick | Mode::AttachmentPick | Mode::Search
+        Mode::Command | Mode::LinkPick | Mode::AttachmentPick
     ) {
         return;
     }

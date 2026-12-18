@@ -1,10 +1,8 @@
-//! `/` (global) and `g/` (local) fuzzy search. While `InboxScreen.search`
-//! is `Some`, the list pane renders `SearchState.results` in place of the
-//! scan threads. The haystack is cached once at mode entry; each keystroke
-//! re-scores in memory via `nucleo-matcher` (fast enough at typical mailbox
-//! sizes — ≤50K rows × sub-ms per keystroke).
+//! `/` (global) and `g/` (local) fuzzy message search. The modal picker
+//! loads the haystack and ranks queries on workers, then commits the matched
+//! state to the message list when the user opens a result.
 //!
-//! Subject + From only for v1; body search arrives later behind FTS5.
+//! Matches cover the subject and sender.
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as NConfig, Matcher, Utf32String};
@@ -34,14 +32,14 @@ pub struct SearchState {
     folder_priority: Vec<u16>,
     /// `(haystack_idx, score)` sorted highest-score first.
     pub results: Vec<(usize, u32)>,
-    /// Msgid the cursor was on before search-mode entry — restored on
-    /// `Esc` so cancelling a search doesn't lose your place.
+    /// Message selected before opening the picker, used when leaving the
+    /// committed result list.
     pub prior_selected_msgid: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub enum SearchKind {
-    /// `/` — within `(account, folder)`. All results share the active
+    /// `g/` — within `(account, folder)`. All results share the active
     /// scope; the folder column in the list pane is redundant but kept
     /// for visual consistency with global results. `account` and
     /// `folder` are recorded for future scope-aware affordances
@@ -52,7 +50,7 @@ pub enum SearchKind {
         #[allow(dead_code)]
         folder: String,
     },
-    /// `g/` — across `folders` within `account` (honoring the sidebar's
+    /// `/` — across `folders` within `account` (honoring the sidebar's
     /// scope; `account = None` crosses every account). `folders` carries
     /// the priority order from `[search].global_folders`; empty means
     /// "every folder, score-only ranking."

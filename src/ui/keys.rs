@@ -16,6 +16,9 @@ pub fn handle(app: &mut App, cfg: &Config, k: KeyEvent) {
     // Tab-switch chords stay global so the user can navigate away
     // even when an editor session is intercepting everything else.
     if global(app, k) {
+        if app.mode == Mode::Search && app.active != 0 {
+            app.exit_search_cancel();
+        }
         crate::ui::paste::clear_prefixes(app);
         return;
     }
@@ -839,15 +842,10 @@ fn command(app: &mut App, cfg: &Config, k: KeyEvent) {
     }
 }
 
-/// `Mode::Search` keymap: text input edits the query (re-ranking each
-/// keystroke), `Esc` cancels (restoring the prior selection), `Enter`
-/// commits (returns to Normal with results pinned in the list pane).
-/// Up/Down (and Ctrl-N/Ctrl-P, fzf-style) walk the result list without
-/// leaving the search field — the reader pane follows automatically
-/// via the next-tick `ensure_body_for_selection`.
+/// The search picker captures text independently of the underlying inbox.
 fn search(app: &mut App, cfg: &Config, k: KeyEvent) {
-    if let Some(s) = app.inbox_mut().search.as_mut()
-        && let Some(shortcut) = s.query.paste_prefix.handle(k, false)
+    if let Some(picker) = app.inbox_mut().search_picker.as_mut()
+        && let Some(shortcut) = picker.query.paste_prefix.handle(k, false)
     {
         if let crate::ui::paste::Shortcut::Read(placement) = shortcut {
             crate::ui::paste::request(app, cfg, placement);
@@ -857,29 +855,30 @@ fn search(app: &mut App, cfg: &Config, k: KeyEvent) {
     match k.code {
         KeyCode::Esc => app.exit_search_cancel(),
         KeyCode::Enter => app.exit_search_commit(),
-        KeyCode::Backspace if search_query_is_empty(app) => app.exit_search_cancel(),
-        KeyCode::Down => app.select_next(),
-        KeyCode::Up => app.select_prev(),
-        KeyCode::Char('n') if k.modifiers.contains(KeyModifiers::CONTROL) => app.select_next(),
-        KeyCode::Char('p') if k.modifiers.contains(KeyModifiers::CONTROL) => app.select_prev(),
         _ => {
-            let inbox = app.inbox_mut();
-            let Some(s) = inbox.search.as_mut() else {
+            let Some(picker) = app.inbox_mut().search_picker.as_mut() else {
                 return;
             };
-            if s.query.handle(k) {
-                s.refresh();
-                inbox.selected = 0;
+            match k.code {
+                KeyCode::Down => picker.move_selection(1),
+                KeyCode::Up => picker.move_selection(-1),
+                KeyCode::Char('n') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    picker.move_selection(1)
+                }
+                KeyCode::Char('p') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    picker.move_selection(-1)
+                }
+                KeyCode::PageDown => picker.preview_page(true),
+                KeyCode::PageUp => picker.preview_page(false),
+                KeyCode::Backspace if picker.query.is_empty() => app.exit_search_cancel(),
+                _ => {
+                    if picker.query.handle(k) {
+                        picker.query_changed();
+                    }
+                }
             }
         }
     }
-}
-
-fn search_query_is_empty(app: &App) -> bool {
-    app.inbox()
-        .search
-        .as_ref()
-        .is_some_and(|s| s.query.is_empty())
 }
 
 fn link_pick(app: &mut App, cfg: &Config, k: KeyEvent) {

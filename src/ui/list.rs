@@ -261,10 +261,10 @@ fn draw_search(
     inbox.list_offset = new_offset;
 }
 
-/// Flat search-result row. Layout: `From          acct/Folder   ★ Subject … Date`,
-/// with the date flushed to the right edge. Account is omitted when the
-/// haystack is already scoped to one account.
-fn render_search_row(
+/// Flat search-result row with adaptive sender and folder columns. Narrow
+/// panes omit the date and, when needed, the folder to prioritize the subject.
+/// Account is omitted when the haystack is already scoped to one account.
+pub(crate) fn render_search_row(
     row: &MessageRow,
     show_account: bool,
     width: usize,
@@ -279,7 +279,11 @@ fn render_search_row(
         folder,
         ..
     } = row;
-    let date_label = format_date(*date, now);
+    let date_label = if width >= 64 {
+        format_date(*date, now)
+    } else {
+        String::new()
+    };
     let date_w = disp_w(&date_label);
     let from = from_addr.as_deref().unwrap_or("(unknown)");
     let subject_text = subject.as_deref().unwrap_or("(no subject)");
@@ -305,21 +309,25 @@ fn render_search_row(
     };
     let subj_style = Style::default().fg(subj_color).add_modifier(subj_mods);
 
-    let from_col_width: usize = 14;
+    let from_col_width = (width / 4).min(14);
     let from_truncated = truncate_pad(from, from_col_width);
     let from_span = format!("{from_truncated}  ");
-    let folder_col_width: usize = 14;
+    let folder_col_width = if width >= 36 { (width / 4).min(14) } else { 0 };
     let folder_label = if show_account {
         format!("{account}/{folder}")
     } else {
         folder.clone()
     };
     let folder_truncated = truncate_pad(&folder_label, folder_col_width);
-    let folder_span = format!("{folder_truncated}  ");
+    let folder_span = if folder_col_width == 0 {
+        String::new()
+    } else {
+        format!("{folder_truncated}  ")
+    };
 
     // Budget the subject from what's left after the date (plus a 2-cell gap)
     // is reserved on the right, so the date is always visible.
-    let gap = 2;
+    let gap = if date_w > 0 { 2 } else { 0 };
     let used = disp_w(&from_span) + disp_w(&folder_span) + flag_cells;
     let avail_subject = width.saturating_sub(used + date_w + gap);
     let subject_truncated = truncate_to(subject_text, avail_subject);

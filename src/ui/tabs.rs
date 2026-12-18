@@ -36,7 +36,8 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
     // tab "bleeding all the way" to the mode tag for some folders.
     f.render_widget(Paragraph::new(""), area);
 
-    let search_active = matches!(app.screens.first(), Some(Screen::Inbox(i)) if i.search.is_some());
+    let search_active = app.mode != Mode::Search
+        && matches!(app.screens.first(), Some(Screen::Inbox(i)) if i.search.is_some());
     let chip_width = if search_active { SEARCH_CHIP_WIDTH } else { 0 };
     let parts = Layout::horizontal([
         Constraint::Length(TAB_STRIP_WIDTH as u16),

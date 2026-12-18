@@ -321,6 +321,7 @@ fn tick(
     app.poll_clipboard();
     ui::cmdline::poll_raw(app, cfg);
     ui::paste::poll(app, cfg);
+    app.poll_search_picker();
     app.poll_address_book(cfg);
     ui::file_complete::poll(app);
     expire_yank_highlight(app);

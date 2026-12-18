@@ -18,6 +18,7 @@ pub mod mouse;
 pub mod paste;
 pub mod reader;
 pub mod search;
+pub mod search_picker;
 pub mod style;
 pub mod tabs;
 pub mod text_input;

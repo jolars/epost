@@ -181,6 +181,21 @@ fuzzy-filter the current directory. The same drop-down appears while typing
 Directory reads and fuzzy matching run in the background. Files are read when
 you send the message, so you can still edit an attachment after adding it.
 
+## Search
+
+Press `/` to open the message picker across the configured search folders, or
+`g/` to search the current folder. Type a sender or subject to narrow the results.
+The highlighted message has a live preview, with results to the left on wide
+terminals and above the preview on smaller terminals.
+
+- Use Up/Down or Ctrl-N/Ctrl-P to select a result.
+- Use Page Up/Page Down to scroll the preview without changing the selection.
+- Press Enter to open the result and continue working with the matched messages.
+- Press Escape to close the picker and return to the previous view.
+
+You can also select results and scroll the preview with the mouse. Previewing a
+message leaves its read status unchanged.
+
 ## Thread folding
 
 In the message list, use these Vim-style keys:

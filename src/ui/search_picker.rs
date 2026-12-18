@@ -1,0 +1,697 @@
+//! Modal fuzzy message picker. Matching and preview parsing run independently
+//! on workers, with at most one in-flight request of each kind per picker.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
+
+use crate::mail::{html, parse};
+use crate::store::index::{Index, MessageRow};
+use crate::ui::app::{MsgRef, ParsedBody};
+use crate::ui::events::AppEvent;
+use crate::ui::reader;
+use crate::ui::search::{SearchKind, SearchState};
+use crate::ui::style::{pane_block, pane_scrollbar};
+use crate::ui::text_input::TextInput;
+use crate::ui::width::disp_w;
+
+const SIDE_BY_SIDE_WIDTH: u16 = 100;
+
+type MatchResult = Result<SearchState, String>;
+type PreviewResult = (MsgRef, Result<(ParsedBody, MessageRow), String>);
+
+pub struct SearchPicker {
+    kind: SearchKind,
+    pub query: TextInput,
+    pub selected: usize,
+    offset: usize,
+    results: Vec<MessageRow>,
+    state: Option<SearchState>,
+    match_rx: Option<Receiver<MatchResult>>,
+    match_error: Option<String>,
+    accept_pending: bool,
+    preview_target: Option<MsgRef>,
+    preview_rx: Option<Receiver<PreviewResult>>,
+    preview: Option<Result<(ParsedBody, MessageRow), String>>,
+    preview_lines: Option<(u16, Vec<Line<'static>>)>,
+    preview_scroll: usize,
+    preview_limit: usize,
+    results_inner: Rect,
+    preview_area: Rect,
+    cache_path: PathBuf,
+    wake: Option<Sender<AppEvent>>,
+}
+
+impl SearchPicker {
+    pub fn new(
+        kind: SearchKind,
+        cache_path: PathBuf,
+        prior_msgid: Option<String>,
+        wake: Option<Sender<AppEvent>>,
+    ) -> Self {
+        let worker_kind = kind.clone();
+        let path = cache_path.clone();
+        let match_rx = spawn_match(wake.clone(), move || {
+            let index = Index::open(&path).map_err(|e| format!("open index: {e:#}"))?;
+            let (account, folders) = match &worker_kind {
+                SearchKind::Local { account, folder } => {
+                    (account, Some(std::slice::from_ref(folder)))
+                }
+                SearchKind::Global { account, folders } => {
+                    (account, (!folders.is_empty()).then_some(folders.as_slice()))
+                }
+            };
+            let rows = index
+                .list_scope(account.as_deref(), folders)
+                .map_err(|e| format!("list scope: {e:#}"))?;
+            Ok(SearchState::new(worker_kind, rows, prior_msgid))
+        });
+        Self {
+            kind,
+            query: TextInput::new(),
+            selected: 0,
+            offset: 0,
+            results: Vec::new(),
+            state: None,
+            match_rx: Some(match_rx),
+            match_error: None,
+            accept_pending: false,
+            preview_target: None,
+            preview_rx: None,
+            preview: None,
+            preview_lines: None,
+            preview_scroll: 0,
+            preview_limit: 0,
+            results_inner: Rect::default(),
+            preview_area: Rect::default(),
+            cache_path,
+            wake,
+        }
+    }
+
+    pub fn query_changed(&mut self) {
+        self.accept_pending = false;
+        self.refresh();
+    }
+
+    /// The latest query is queued implicitly while a match job owns the haystack.
+    /// Moving the state into that worker avoids cloning the entire mailbox.
+    fn refresh(&mut self) {
+        if self.match_rx.is_some()
+            || self
+                .state
+                .as_ref()
+                .is_none_or(|s| s.query.as_str() == self.query.as_str())
+        {
+            return;
+        }
+        let mut state = self.state.take().expect("checked state");
+        state.query = self.query.clone();
+        self.match_rx = Some(spawn_match(self.wake.clone(), move || {
+            state.refresh();
+            Ok(state)
+        }));
+    }
+
+    pub fn poll(&mut self) -> bool {
+        if let Some(rx) = &self.match_rx {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err("search worker disconnected".into())),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.match_rx = None;
+                match result {
+                    Ok(state) => {
+                        if state.query.as_str() == self.query.as_str() {
+                            self.results = state
+                                .results
+                                .iter()
+                                .filter_map(|(i, _)| state.haystack.get(*i))
+                                .cloned()
+                                .collect();
+                            self.selected = 0;
+                            self.offset = 0;
+                        }
+                        self.state = Some(state);
+                        self.refresh();
+                    }
+                    Err(error) => {
+                        self.match_error = Some(error);
+                        self.results.clear();
+                    }
+                }
+            }
+        }
+        if self.accept_pending && self.match_rx.is_none() {
+            self.accept_pending = false;
+            if !self.results.is_empty() {
+                return true;
+            }
+        }
+        self.poll_preview();
+        false
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        self.selected = self
+            .selected
+            .saturating_add_signed(delta)
+            .min(self.results.len().saturating_sub(1));
+    }
+
+    pub fn scroll_preview(&mut self, delta: isize) {
+        self.preview_scroll = self
+            .preview_scroll
+            .saturating_add_signed(delta)
+            .min(self.preview_limit);
+    }
+
+    pub fn preview_page(&mut self, down: bool) {
+        let step = self.preview_area.height.saturating_sub(3).max(1) as isize;
+        self.scroll_preview(if down { step } else { -step });
+    }
+
+    /// Enter opens only results corresponding to the current query, never a
+    /// stale selection from a previous asynchronous match.
+    pub fn accept(&mut self) -> Option<(SearchState, usize)> {
+        if self.match_rx.is_some() {
+            self.accept_pending = true;
+            return None;
+        }
+        if self.results.is_empty() {
+            return None;
+        }
+        let mut state = self.state.take()?;
+        if let Some(Ok((_, row))) = &self.preview
+            && self
+                .results
+                .get(self.selected)
+                .is_some_and(|selected| MsgRef::of(row).matches(selected))
+        {
+            state.patch_msg(&MsgRef::of(row), &row.path, &row.flags);
+        }
+        state.query = self.query.clone();
+        Some((state, self.selected.min(self.results.len() - 1)))
+    }
+
+    fn poll_preview(&mut self) {
+        let row = self.results.get(self.selected).cloned();
+        let target = row.as_ref().map(MsgRef::of);
+        if target != self.preview_target {
+            self.preview_target = target.clone();
+            self.preview = None;
+            self.preview_lines = None;
+            self.preview_scroll = 0;
+            self.preview_limit = 0;
+        }
+        if let Some(rx) = &self.preview_rx {
+            match rx.try_recv() {
+                Ok((loaded, result)) => {
+                    self.preview_rx = None;
+                    if Some(&loaded) == target.as_ref() {
+                        if let Ok((_, current)) = &result {
+                            if let Some(state) = self.state.as_mut() {
+                                state.patch_msg(&loaded, &current.path, &current.flags);
+                            }
+                            if let Some(row) = self.results.get_mut(self.selected) {
+                                row.path = current.path.clone();
+                                row.flags = current.flags.clone();
+                            }
+                        }
+                        self.preview = Some(result);
+                        self.preview_lines = None;
+                    }
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.preview_rx = None;
+                    self.preview = Some(Err("preview worker disconnected".into()));
+                    self.preview_lines = None;
+                }
+            }
+        }
+        if self.preview.is_some() {
+            return;
+        }
+        if let (Some(row), Some(target)) = (row, target) {
+            let wake = self.wake.clone();
+            let cache = self.cache_path.clone();
+            let (tx, rx) = mpsc::channel();
+            self.preview_rx = Some(rx);
+            std::thread::spawn(move || {
+                let result = load_preview(&row, &cache);
+                let _ = tx.send((target, result));
+                if let Some(wake) = wake {
+                    let _ = wake.send(AppEvent::Wake);
+                }
+            });
+        }
+    }
+
+    pub fn mouse(&mut self, event: crossterm::event::MouseEvent) {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let point = (event.column, event.row);
+        let contains = |r: Rect| {
+            point.0 >= r.x && point.0 < r.right() && point.1 >= r.y && point.1 < r.bottom()
+        };
+        if contains(self.results_inner) {
+            match event.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let row = self.offset + (event.row - self.results_inner.y) as usize;
+                    if row < self.results.len() {
+                        self.selected = row;
+                    }
+                }
+                MouseEventKind::ScrollDown => self.move_selection(3),
+                MouseEventKind::ScrollUp => self.move_selection(-3),
+                _ => {}
+            }
+        } else if contains(self.preview_area) {
+            match event.kind {
+                MouseEventKind::ScrollDown => self.scroll_preview(3),
+                MouseEventKind::ScrollUp => self.scroll_preview(-3),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn spawn_match(
+    wake: Option<Sender<AppEvent>>,
+    work: impl FnOnce() -> MatchResult + Send + 'static,
+) -> Receiver<MatchResult> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+        if let Some(wake) = wake {
+            let _ = wake.send(AppEvent::Wake);
+        }
+    });
+    rx
+}
+
+fn load_preview(
+    row: &MessageRow,
+    cache: &std::path::Path,
+) -> Result<(ParsedBody, MessageRow), String> {
+    let mut current = row.clone();
+    let body = parse::read_body(&current.path)
+        .or_else(|_| {
+            // Maildir flag flips may have renamed the file since the snapshot.
+            let index = Index::open(cache)?;
+            current = index
+                .get(&row.msgid, &row.account, &row.folder)?
+                .ok_or_else(|| anyhow::anyhow!("message no longer exists"))?;
+            parse::read_body(&current.path)
+        })
+        .map_err(|e| format!("{e:#}"))?;
+    Ok((
+        ParsedBody {
+            msgid: current.msgid.clone(),
+            to: body.to,
+            cc: body.cc,
+            bcc: body.bcc,
+            blocks: body.html.as_deref().map(html::parse).unwrap_or_default(),
+            raw_html: None,
+            plain_fallback: body.plain,
+            cid_parts: Default::default(),
+            attachments: body.attachments,
+        },
+        current,
+    ))
+}
+
+/// The popup keeps a small margin around the normal inbox. A horizontal
+/// split is used only when both columns can retain a readable text width.
+fn popup_rect(area: Rect) -> Rect {
+    let margin_x = area.width / 20;
+    let margin_y = area.height / 12;
+    Rect::new(
+        area.x + margin_x,
+        area.y + margin_y,
+        area.width.saturating_sub(2 * margin_x),
+        area.height.saturating_sub(2 * margin_y),
+    )
+}
+
+fn content_areas(area: Rect) -> (Rect, Rect) {
+    let panes = if area.width >= SIDE_BY_SIDE_WIDTH {
+        Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)]).split(area)
+    } else {
+        Layout::vertical([Constraint::Percentage(42), Constraint::Percentage(58)]).split(area)
+    };
+    (panes[0], panes[1])
+}
+
+pub fn draw(f: &mut Frame, area: Rect, picker: &mut SearchPicker) {
+    let popup = popup_rect(area);
+    let title = match &picker.kind {
+        SearchKind::Local { folder, .. } => format!(" Search · {folder} "),
+        SearchKind::Global { .. } => " Search · global ".into(),
+    };
+    f.buffer_mut()
+        .set_style(area, Style::default().add_modifier(Modifier::DIM));
+    f.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(title);
+    let inner = block.inner(popup);
+    f.render_widget(block, popup);
+    let parts = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(u16::from(inner.height >= 8)),
+    ])
+    .split(inner);
+    draw_query(f, parts[0], &picker.query);
+    let (results, preview) = content_areas(parts[1]);
+    draw_results(f, results, picker);
+    draw_preview(f, preview, picker);
+    let help = if inner.width >= 58 {
+        " ↑↓ Select  ·  Enter Open  ·  Esc Close  ·  PgUp/PgDn Preview "
+    } else {
+        " ↑↓ Select  ·  Enter Open  ·  Esc Close "
+    };
+    f.render_widget(
+        Paragraph::new(help).style(Style::default().fg(Color::DarkGray)),
+        parts[2],
+    );
+}
+
+fn draw_query(f: &mut Frame, area: Rect, query: &TextInput) {
+    if area.width < 3 || area.height == 0 {
+        return;
+    }
+    let (before, after) = query.as_str().split_at(query.cursor());
+    let available = area.width.saturating_sub(3) as usize;
+    let mut start = before.len();
+    let mut used = 0;
+    for (i, c) in before.char_indices().rev() {
+        let width = disp_w(c.encode_utf8(&mut [0; 4]));
+        if used + width > available {
+            break;
+        }
+        used += width;
+        start = i;
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("❯ ", Style::default().fg(Color::Yellow)),
+            Span::raw(before[start..].to_string()),
+            Span::raw(after.to_string()),
+        ])),
+        area,
+    );
+    f.set_cursor_position((area.x + 2 + used as u16, area.y));
+}
+
+fn draw_results(f: &mut Frame, area: Rect, picker: &mut SearchPicker) {
+    let title = if picker.match_rx.is_some() {
+        " Results · searching… ".into()
+    } else {
+        format!(" Results ({}) ", picker.results.len())
+    };
+    let block = pane_block(&title, true);
+    picker.results_inner = block.inner(area);
+    let width = picker.results_inner.width.saturating_sub(2) as usize;
+    let height = picker.results_inner.height as usize;
+    if height == 0 {
+        f.render_widget(block, area);
+        return;
+    }
+    if picker.results.is_empty() {
+        let message = picker
+            .match_error
+            .as_deref()
+            .unwrap_or(if picker.match_rx.is_some() {
+                "Searching…"
+            } else {
+                "No matches"
+            });
+        f.render_widget(Paragraph::new(message).block(block), area);
+        return;
+    }
+    picker.selected = picker.selected.min(picker.results.len() - 1);
+    picker.offset = picker
+        .offset
+        .min(picker.selected)
+        .max((picker.selected + 1).saturating_sub(height));
+    picker.offset = picker
+        .offset
+        .min(picker.results.len().saturating_sub(height));
+    let end = (picker.offset + height).min(picker.results.len());
+    let show_account = match &picker.kind {
+        SearchKind::Local { account, .. } | SearchKind::Global { account, .. } => account.is_none(),
+    };
+    let now = jiff::ZonedDateTime::now();
+    let items = picker.results[picker.offset..end]
+        .iter()
+        .map(|row| {
+            ListItem::new(crate::ui::list::render_search_row(
+                row,
+                show_account,
+                width,
+                &now,
+            ))
+        })
+        .collect::<Vec<_>>();
+    let mut state = ListState::default();
+    state.select(Some(picker.selected - picker.offset));
+    f.render_stateful_widget(
+        List::new(items)
+            .block(block)
+            .highlight_symbol("▌ ")
+            .highlight_style(Style::default().fg(Color::White).bg(Color::Blue)),
+        area,
+        &mut state,
+    );
+    pane_scrollbar(f, area, picker.selected, picker.results.len(), true);
+}
+
+fn draw_preview(f: &mut Frame, area: Rect, picker: &mut SearchPicker) {
+    picker.preview_area = area;
+    let block = pane_block(" Preview ", false);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let Some(row) = picker.results.get(picker.selected) else {
+        return;
+    };
+    if picker
+        .preview_lines
+        .as_ref()
+        .is_none_or(|(width, _)| *width != inner.width)
+    {
+        let parsed = picker
+            .preview
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map(|(body, _)| body);
+        let mut lines = reader::message_headers(row, parsed, inner.width);
+        lines.push(Line::raw(""));
+        match &picker.preview {
+            Some(Ok((body, _))) => lines.extend(
+                reader::layout(
+                    &body.blocks,
+                    inner.width,
+                    &body.attachments,
+                    body.plain_fallback.as_deref(),
+                    None,
+                    None,
+                )
+                .lines,
+            ),
+            Some(Err(error)) => {
+                lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)))
+            }
+            None => lines.push(Line::styled(
+                "Loading preview…",
+                Style::default().fg(Color::DarkGray),
+            )),
+        }
+        picker.preview_lines = Some((inner.width, lines));
+    }
+    let (_, lines) = picker
+        .preview_lines
+        .as_ref()
+        .expect("preview layout cached");
+    let total = lines.len();
+    picker.preview_limit = total.saturating_sub(inner.height as usize);
+    picker.preview_scroll = picker.preview_scroll.min(picker.preview_limit);
+    let end = (picker.preview_scroll + inner.height as usize).min(total);
+    f.render_widget(
+        Paragraph::new(lines[picker.preview_scroll..end].to_vec()),
+        inner,
+    );
+    pane_scrollbar(f, area, picker.preview_scroll, total, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::time::{Duration, Instant};
+
+    use crate::config::Config;
+    use crate::store::thread::ThreadedRow;
+    use crate::ui::app::{App, Mode, Pane, ScanState};
+    use crate::ui::keys;
+
+    fn fixture() -> (tempfile::TempDir, App, Config) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("index.sqlite");
+        let cfg = Config::default();
+        let mut index = Index::open(&cache).unwrap();
+        let mut rows = Vec::new();
+        for (i, subject) in ["Alpha notice", "Beta report", "Gamma update"]
+            .into_iter()
+            .enumerate()
+        {
+            let path = dir.path().join(format!("message-{i}:2,"));
+            let body = format!(
+                "Message-ID: <{i}@example.test>\r\nFrom: a@example.test\r\nTo: b@example.test\r\nSubject: {subject}\r\nContent-Type: text/html\r\n\r\n<h1>Preview {subject}</h1><p>{}</p>",
+                "Long body content. ".repeat(150)
+            );
+            std::fs::write(&path, body).unwrap();
+            let row = MessageRow {
+                msgid: format!("{i}@example.test"),
+                account: "work".into(),
+                folder: "INBOX".into(),
+                path,
+                date: (10 - i) as i64,
+                from_addr: Some("a@example.test".into()),
+                subject: Some(subject.into()),
+                in_reply: None,
+                refs: vec![],
+                flags: String::new(),
+            };
+            index.upsert(&row).unwrap();
+            rows.push(ThreadedRow { depth: 0, row });
+        }
+        let mut app = App::new(&cfg, cache, None, None);
+        app.inbox_mut().scan = ScanState::Ready(rows);
+        app.inbox_mut().focus = Pane::Reader;
+        app.inbox_mut().selected = 2;
+        (dir, app, cfg)
+    }
+
+    fn wait_until(app: &mut App, done: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(app) {
+            app.poll_search_picker();
+            assert!(Instant::now() < deadline, "picker worker did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn press(app: &mut App, cfg: &Config, code: KeyCode) {
+        keys::handle(app, cfg, KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn picker_preview_resizes_and_cancel_preserves_inbox() {
+        let (_dir, mut app, cfg) = fixture();
+        press(&mut app, &cfg, KeyCode::Char('/'));
+        assert_eq!(app.mode, Mode::Search);
+        wait_until(&mut app, |app| {
+            app.inbox()
+                .search_picker
+                .as_ref()
+                .is_some_and(|p| p.preview.as_ref().is_some_and(Result::is_ok))
+        });
+        assert_eq!(app.inbox().selected, 2);
+        assert!(app.inbox().search.is_none());
+        assert_eq!(app.inbox().focus, Pane::Reader);
+        press(&mut app, &cfg, KeyCode::Down);
+        wait_until(&mut app, |app| {
+            app.inbox().search_picker.as_ref().is_some_and(|p| {
+                p.preview.as_ref().is_some_and(|result| {
+                    result
+                        .as_ref()
+                        .is_ok_and(|(_, row)| row.msgid == "1@example.test")
+                })
+            })
+        });
+        for (width, height) in [(140, 38), (76, 35), (24, 10), (6, 4)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|f| crate::ui::app::draw(f, &mut app))
+                .unwrap();
+            let picker = app.inbox().search_picker.as_ref().unwrap();
+            if width == 140 {
+                assert!(picker.results_inner.right() <= picker.preview_area.x);
+                assert_eq!(picker.results_inner.y - 1, picker.preview_area.y);
+            } else if width == 76 {
+                assert!(picker.results_inner.bottom() <= picker.preview_area.y);
+                assert_eq!(picker.results_inner.x - 1, picker.preview_area.x);
+                assert!(
+                    picker
+                        .preview_lines
+                        .as_ref()
+                        .unwrap()
+                        .1
+                        .iter()
+                        .any(|line| line.to_string().contains("Preview Beta report"))
+                );
+                assert!(picker.preview_limit > 0);
+                press(&mut app, &cfg, KeyCode::PageDown);
+                assert!(app.inbox().search_picker.as_ref().unwrap().preview_scroll > 0);
+            }
+        }
+        // The normal tick may load the original inbox selection, but must
+        // never mark the independently previewed result as seen.
+        app.ensure_body_for_selection();
+        let index = Index::open(&app.cache_path).unwrap();
+        assert!(
+            !index
+                .get("1@example.test", "work", "INBOX")
+                .unwrap()
+                .unwrap()
+                .flags
+                .contains('S')
+        );
+        press(&mut app, &cfg, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.inbox().selected, 2);
+        assert_eq!(app.inbox().focus, Pane::Reader);
+        assert!(app.inbox().search_picker.is_none());
+    }
+
+    #[test]
+    fn enter_during_matching_opens_only_latest_query() {
+        let (_dir, mut app, cfg) = fixture();
+        press(&mut app, &cfg, KeyCode::Char('g'));
+        press(&mut app, &cfg, KeyCode::Char('/'));
+        for c in "beta".chars() {
+            press(&mut app, &cfg, KeyCode::Char(c));
+        }
+        press(&mut app, &cfg, KeyCode::Enter);
+        wait_until(&mut app, |app| app.mode == Mode::Normal);
+        assert!(app.inbox().search_picker.is_none());
+        assert_eq!(
+            app.inbox().selected_msgid().as_deref(),
+            Some("1@example.test")
+        );
+        assert_eq!(app.inbox().search.as_ref().unwrap().query.as_str(), "beta");
+        assert_eq!(app.inbox().focus, Pane::Reader);
+        // Reopening then cancelling keeps the committed results and cursor.
+        press(&mut app, &cfg, KeyCode::Char('/'));
+        press(&mut app, &cfg, KeyCode::Esc);
+        assert_eq!(
+            app.inbox().selected_msgid().as_deref(),
+            Some("1@example.test")
+        );
+        assert_eq!(app.inbox().search.as_ref().unwrap().query.as_str(), "beta");
+    }
+}

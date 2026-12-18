@@ -100,7 +100,7 @@ fn target(app: &App) -> Option<Target> {
     }
     let kind = match app.mode {
         Mode::Command => TargetKind::Command,
-        Mode::Search if app.inbox().search.is_some() => TargetKind::Search,
+        Mode::Search if app.inbox().search_picker.is_some() => TargetKind::Search,
         Mode::Normal => {
             let c = app.active_compose()?;
             if c.confirm_close.is_some() || c.from_picker.is_some() {
@@ -151,10 +151,9 @@ pub fn insert(app: &mut App, cfg: &Config, text: &str, placement: Placement) {
         TargetKind::Command => insert_single(&mut app.cmdline, text, placement, false),
         TargetKind::Search => {
             let inbox = app.inbox_mut();
-            let s = inbox.search.as_mut().expect("checked target");
-            insert_single(&mut s.query, text, placement, false);
-            s.refresh();
-            inbox.selected = 0;
+            let picker = inbox.search_picker.as_mut().expect("checked target");
+            insert_single(&mut picker.query, text, placement, false);
+            picker.query_changed();
         }
         TargetKind::Body(_) => {
             let c = app.active_compose_mut().expect("checked target");
@@ -246,8 +245,8 @@ pub fn poll(app: &mut App, cfg: &Config) {
 
 pub fn clear_prefixes(app: &mut App) {
     app.cmdline.paste_prefix = Prefix::None;
-    if let Some(s) = app.inbox_mut().search.as_mut() {
-        s.query.paste_prefix = Prefix::None;
+    if let Some(picker) = app.inbox_mut().search_picker.as_mut() {
+        picker.query.paste_prefix = Prefix::None;
     }
     for screen in &mut app.screens {
         if let Screen::Compose(c) = screen {
@@ -261,7 +260,6 @@ mod tests {
     use super::*;
     use crate::mail::compose::Draft;
     use crate::ui::compose::ComposeScreen;
-    use crate::ui::search::{SearchKind, SearchState};
     use std::sync::mpsc;
 
     fn app() -> (App, Config, tempfile::TempDir) {
@@ -446,24 +444,16 @@ mod tests {
     fn paste_refreshes_search_without_committing_and_empty_paste_is_noop() {
         let (mut app, cfg, _dir) = app();
         app.active = 0;
-        app.mode = Mode::Search;
-        app.inbox_mut().search = Some(Box::new(SearchState::new(
-            SearchKind::Local {
-                account: None,
-                folder: "INBOX".into(),
-            },
-            vec![],
-            None,
-        )));
         app.inbox_mut().selected = 5;
+        app.enter_search_local();
         insert(&mut app, &cfg, "", Placement::Cursor);
         assert_eq!(app.inbox().selected, 5);
         insert(&mut app, &cfg, "hello\r\nworld", Placement::Cursor);
         assert_eq!(
-            app.inbox().search.as_ref().unwrap().query.as_str(),
+            app.inbox().search_picker.as_ref().unwrap().query.as_str(),
             "hello world"
         );
         assert_eq!(app.mode, Mode::Search);
-        assert_eq!(app.inbox().selected, 0);
+        assert_eq!(app.inbox().selected, 5);
     }
 }
