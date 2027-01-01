@@ -4542,6 +4542,21 @@ Date: Thu, 28 May 2026 12:00:00 +0000\r\n\
         panic!("scan worker never reported");
     }
 
+    pub(super) fn drain_refresh(app: &mut App, cfg: &Config) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll_watch(cfg);
+            if app.inbox().rescan_rx.is_none()
+                && app.inbox().pending_dirty.is_empty()
+                && !app.inbox().pending_view_refresh
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "view refresh timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Pump `poll_switch` until the in-flight folder-switch worker reports.
     /// `switch_to_scope` is async now (rows land via `poll_switch`), so any
     /// test asserting on the post-switch list must drain first. A no-op
@@ -5610,20 +5625,6 @@ Date: Thu, 28 May 2026 12:00:00 +0000\r\n\
         app.inbox_mut()
             .pending_dirty
             .insert(("personal".into(), "Archive".into()));
-        let drain_refresh = |app: &mut App, cfg: &Config| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                app.poll_watch(cfg);
-                if app.inbox().rescan_rx.is_none()
-                    && app.inbox().pending_dirty.is_empty()
-                    && !app.inbox().pending_view_refresh
-                {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "view refresh timed out");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
         drain_refresh(&mut app, &cfg);
         assert_eq!(waiting_count(&app), 1);
         assert_eq!(app.inbox().threaded().len(), 2);
@@ -6133,6 +6134,60 @@ mod undo_integration_tests {
         }
         body.push_str("\r\nbody\r\n");
         fs::write(inbox.join("cur").join(basename), body).unwrap();
+    }
+
+    #[test]
+    fn archive_folded_thread_skips_archived_root_and_undo_restores_replies() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = account_with_folders(&tmp, Some("Archive"), None);
+        let root = tmp.path().join("Mail/personal");
+        let archive = root.join(".Archive/cur");
+        let inbox = root.join("cur");
+        fs::create_dir_all(&archive).unwrap();
+        drop_thread_msg(
+            &tmp,
+            "root:2,S",
+            "root",
+            None,
+            "Thu, 28 May 2026 12:00:00 +0000",
+        );
+        fs::rename(inbox.join("root:2,S"), archive.join("root:2,S")).unwrap();
+        for name in ["first", "second"] {
+            drop_thread_msg(
+                &tmp,
+                name,
+                name,
+                Some("root"),
+                "Thu, 28 May 2026 12:01:00 +0000",
+            );
+        }
+
+        let mut app = App::new(&cfg, tmp.path().join("index.sqlite"), None, None);
+        drain_scan(&mut app, &cfg);
+        app.inbox_mut().focus = Pane::List;
+        app.inbox_mut().fold_thread(ThreadFold::CloseAll);
+        assert_eq!(app.inbox().collapsed_summary(0).unwrap().0, 3);
+        assert_eq!(
+            app.inbox().selected_message_row().unwrap().folder,
+            "Archive"
+        );
+
+        crate::ui::keys::handle(
+            &mut app,
+            &cfg,
+            KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT),
+        );
+        assert_eq!(fs::read_dir(&archive).unwrap().count(), 3);
+        assert_eq!(app.undo_stack.undo_len(), 1);
+        drain_refresh(&mut app, &cfg);
+        assert!(app.inbox().threaded().is_empty());
+
+        app.undo(&cfg);
+        assert!(archive.join("root:2,S").exists());
+        assert_eq!(fs::read_dir(&archive).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&inbox).unwrap().count(), 2);
     }
 
     #[test]

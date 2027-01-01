@@ -375,7 +375,7 @@ fn move_named(app: &mut App, cfg: &Config, kind: MoveKind) {
     app.move_selected_to(&target, cfg);
 }
 
-/// Re-export for the `a` / `D` keybindings: dispatch the same `:archive`
+/// Re-export for the `a` / `d` keybindings: dispatch the same `:archive`
 /// / `:trash` path the cmdline would, so account/folder resolution lives
 /// in one place.
 pub fn archive_selected(app: &mut App, cfg: &Config) {
@@ -386,88 +386,81 @@ pub fn trash_selected(app: &mut App, cfg: &Config) {
     move_named(app, cfg, MoveKind::Trash);
 }
 
-/// Trash every message in the same thread as the current selection.
-///
-/// The visible inbox is laid out by `build_threads` as flat thread
-/// blocks (root at `depth == 0` followed by all descendants), so the
-/// thread is the slice from the nearest preceding `depth == 0` up to
-/// the next one. Cross-folder routing is per-row: each message's own
-/// account decides which Trash folder it lands in. Messages on accounts
-/// without a configured `trash_folder` are skipped (and counted in the
-/// status row) rather than failing the whole batch. The collected moves
-/// land as a single `UndoAction::Batch` so `u` restores the entire
-/// thread in one step.
-///
-/// Disabled in `/` search mode — search results are flat (not threaded)
-/// so "the thread" isn't a meaningful concept; the user can `d`
-/// individual rows or escape search first.
+pub fn archive_thread_selected(app: &mut App, cfg: &Config) {
+    move_thread_selected(app, cfg, MoveKind::Archive);
+}
+
 pub fn trash_thread_selected(app: &mut App, cfg: &Config) {
+    move_thread_selected(app, cfg, MoveKind::Trash);
+}
+
+/// Snapshot the full thread, including folded replies, before moving any
+/// rows. Each account resolves its own destination. Only actual moves
+/// belong in the batch so undo leaves previously filed messages in place.
+fn move_thread_selected(app: &mut App, cfg: &Config, kind: MoveKind) {
+    let label = kind.label();
+    let target = kind.role().label();
     if app.inbox().search.is_some() {
-        app.status_error = Some("trash-thread: not available in search".into());
+        app.status_error = Some(format!("{label}-thread: not available in search"));
         return;
     }
-    // `D` trashes the cursor's whole thread, not the multi-select range —
-    // drop any open selection so its highlight band doesn't linger.
     app.inbox_mut().list_visual = None;
-    let (start, members) = {
-        let inbox = app.inbox();
-        let Some(range) = inbox.selected_thread_range() else {
-            app.status_error = Some("trash-thread: no message selected".into());
-            return;
-        };
-        let start = inbox.visible_index(range.start);
-        let members: Vec<MsgRef> = inbox.threaded()[range]
-            .iter()
-            .map(|t| MsgRef::of(&t.row))
-            .collect();
-        (start, members)
+    let inbox = app.inbox();
+    let Some(range) = inbox.selected_thread_range() else {
+        app.status_error = Some(format!("{label}-thread: no message selected"));
+        return;
     };
-    // Filter out messages on accounts without a configured Trash; report
-    // them as skipped so the user knows what didn't move.
-    let mut targets: Vec<MsgRef> = Vec::with_capacity(members.len());
-    let mut skipped = 0usize;
-    for member in &members {
-        let Some(account) = cfg.accounts.get(&member.account) else {
-            skipped += 1;
-            continue;
-        };
-        if account
-            .role_disk_name(crate::config::FolderRole::Trash)
-            .is_none()
-        {
-            skipped += 1;
-            continue;
-        }
-        targets.push(member.clone());
-    }
-    if targets.is_empty() {
-        app.status_error = Some(format!(
-            "trash-thread: no trash configured for any of the {} message(s)",
-            members.len()
-        ));
+    let start = inbox.visible_index(range.start);
+    let targets: Vec<_> = inbox.threaded()[range]
+        .iter()
+        .filter(|t| t.row.folder != target)
+        .map(|t| MsgRef::of(&t.row))
+        .collect();
+    let total = targets.len();
+    if total == 0 {
+        app.status_error = Some(format!("thread already in {target}"));
         return;
     }
+    let mut skipped = 0;
+    let mut actions = Vec::with_capacity(total);
     // Park the selection at the thread's start row. After each per-row
     // drop, the row that was below slides into this index, so by the
     // end the cursor lands on the row that replaced the thread (or the
     // last surviving row if the thread sat at the end of the list).
     app.inbox_mut().selected = start;
-    let target = MoveKind::Trash.role().label().to_string();
-    let mut actions: Vec<UndoAction> = Vec::with_capacity(targets.len());
     for member in &targets {
-        if let Some(action) = app.move_msgid_to(member, &target, cfg) {
+        if cfg
+            .accounts
+            .get(&member.account)
+            .and_then(|account| account.role_disk_name(kind.role()))
+            .is_none()
+        {
+            skipped += 1;
+            continue;
+        }
+        if let Some(action) = app.move_msgid_to(member, target, cfg) {
             actions.push(action);
         }
     }
+    if skipped == total {
+        app.status_error = Some(format!(
+            "{label}-thread: no {label} configured for any of the {total} message(s)"
+        ));
+        return;
+    }
     let moved = actions.len();
-    let total = members.len();
     if !actions.is_empty() {
         app.undo_stack.record(UndoAction::Batch(actions));
     }
+    let verb = match kind {
+        MoveKind::Archive => "archived",
+        MoveKind::Trash => "trashed",
+        MoveKind::Spam => "marked as spam",
+    };
     app.status_error = Some(if skipped == 0 {
-        format!("trashed thread ({moved} of {total})")
+        format!("{verb} thread ({moved} of {total})")
     } else {
-        format!("trashed thread ({moved} of {total}, skipped {skipped})")
+        format!("{verb} thread ({moved} of {total}, skipped {skipped})")
     });
 }
 

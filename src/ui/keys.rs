@@ -435,6 +435,7 @@ fn inbox_normal(app: &mut App, cfg: &Config, k: KeyEvent) {
             KeyCode::Char('*') => cmdline::flag_selection(app, 'F'),
             KeyCode::Char('x') => cmdline::flag_selection(app, 'T'),
             KeyCode::Char('a') => cmdline::archive_selected(app, cfg),
+            KeyCode::Char('A') => cmdline::archive_thread_selected(app, cfg),
             KeyCode::Char('d') => cmdline::trash_selected(app, cfg),
             KeyCode::Char('D') => cmdline::trash_thread_selected(app, cfg),
             KeyCode::Char('c') => cmdline::open_blank_compose_external(app, cfg),

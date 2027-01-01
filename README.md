@@ -259,10 +259,13 @@ In the message list, use these Vim-style keys:
 - `zR` expands all threads in the current folder.
 
 A collapsed thread shows its root, message count, and unread count. Navigation
-and visual selections use visible rows. `D` still trashes the entire thread,
-including hidden replies from other folders. Other message actions operate
-on the selected visible message or range, using each message's actual folder. Folding is remembered during the session, and search results
-remain flat.
+and visual selections use visible rows. Press `A` to archive the whole thread
+or `D` to trash it, including hidden replies from other folders. Messages
+already in the destination stay there. Press `u` once to undo the thread move.
+
+Other message actions operate on the selected visible message or range, using
+each message's actual folder. Folding is remembered during the session, and
+search results remain flat.
 
 ## Message source
 
